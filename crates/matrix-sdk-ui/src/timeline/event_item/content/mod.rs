@@ -47,6 +47,7 @@ use ruma::{
             name::RoomNameEventContent,
             pinned_events::RoomPinnedEventsEventContent,
             power_levels::RoomPowerLevelsEventContent,
+            retention::RoomRetentionEventContent,
             server_acl::RoomServerAclEventContent,
             third_party_invite::RoomThirdPartyInviteEventContent,
             tombstone::RoomTombstoneEventContent,
@@ -781,6 +782,9 @@ pub enum AnyOtherStateEventContentChange {
     /// m.room.power_levels
     RoomPowerLevels(StateEventContentChange<RoomPowerLevelsEventContent>),
 
+    /// m.room.retention
+    RoomRetention(StateEventContentChange<RoomRetentionEventContent>),
+
     /// m.room.server_acl
     RoomServerAcl(StateEventContentChange<RoomServerAclEventContent>),
 
@@ -827,6 +831,7 @@ impl AnyOtherStateEventContentChange {
             AnyStateEventContentChange::RoomName(c) => Self::RoomName(c),
             AnyStateEventContentChange::RoomPinnedEvents(c) => Self::RoomPinnedEvents(c),
             AnyStateEventContentChange::RoomPowerLevels(c) => Self::RoomPowerLevels(c),
+            AnyStateEventContentChange::RoomRetention(c) => Self::RoomRetention(c),
             AnyStateEventContentChange::RoomServerAcl(c) => Self::RoomServerAcl(c),
             AnyStateEventContentChange::RoomThirdPartyInvite(c) => Self::RoomThirdPartyInvite(c),
             AnyStateEventContentChange::RoomTombstone(c) => Self::RoomTombstone(c),
@@ -854,6 +859,7 @@ impl AnyOtherStateEventContentChange {
             Self::RoomName(c) => c.event_type(),
             Self::RoomPinnedEvents(c) => c.event_type(),
             Self::RoomPowerLevels(c) => c.event_type(),
+            Self::RoomRetention(c) => c.event_type(),
             Self::RoomServerAcl(c) => c.event_type(),
             Self::RoomThirdPartyInvite(c) => c.event_type(),
             Self::RoomTombstone(c) => c.event_type(),
@@ -904,6 +910,9 @@ impl AnyOtherStateEventContentChange {
             }
             Self::RoomPowerLevels(c) => {
                 Self::RoomPowerLevels(StateEventContentChange::Redacted(c.clone().redact(rules)))
+            }
+            Self::RoomRetention(c) => {
+                Self::RoomRetention(StateEventContentChange::Redacted(c.clone().redact(rules)))
             }
             Self::RoomServerAcl(c) => {
                 Self::RoomServerAcl(StateEventContentChange::Redacted(c.clone().redact(rules)))

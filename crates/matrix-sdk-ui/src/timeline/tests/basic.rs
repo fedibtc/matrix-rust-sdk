@@ -289,6 +289,25 @@ async fn test_other_state() {
 }
 
 #[async_test]
+async fn test_retention_state() {
+    let timeline = TestTimeline::new().await;
+    let mut stream = timeline.subscribe().await;
+
+    let f = &timeline.factory;
+    let week = std::time::Duration::from_secs(7 * 24 * 60 * 60);
+    let content =
+        ruma::events::room::retention::RoomRetentionEventContent::new().at_most(week).unwrap();
+    timeline.handle_live_event(f.event(content).state_key("").sender(User::Alice)).await;
+
+    let item = assert_next_matches!(stream, VectorDiff::PushBack { value } => value);
+    assert_let!(TimelineItemContent::OtherState(ev) = item.as_event().unwrap().content());
+    assert_eq!(ev.content().event_type().to_string(), "m.room.retention");
+    assert_let!(AnyOtherStateEventContentChange::RoomRetention(full_content) = ev.content());
+    assert_let!(StateEventContentChange::Original { content, .. } = full_content);
+    assert_eq!(content.max_lifetime(), Some(week));
+}
+
+#[async_test]
 async fn test_internal_id_prefix() {
     let timeline =
         TestTimelineBuilder::new().internal_id_prefix("le_prefix_".to_owned()).build().await;

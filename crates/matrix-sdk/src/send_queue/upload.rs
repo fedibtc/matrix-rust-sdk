@@ -1022,8 +1022,7 @@ impl QueueStorage {
             // (something else was being sent), or it was actively being sent.
             trace!("could remove thumbnail request, removing 2 dependent requests now");
 
-            // 1. Try to abort sending using the being_sent info, in case it was
-            //    active.
+            // 1. Try to abort sending using the being_sent info, in case it was active.
             if let Some(info) = guard.being_sent.as_ref()
                 && info.transaction_id == *thumbnail_txn
             {
@@ -1065,8 +1064,7 @@ impl QueueStorage {
                 // sent.
                 trace!("could remove file upload request, removing 1 dependent request");
 
-                // 1. Try to abort sending using the being_sent info, in case it
-                //    was active.
+                // 1. Try to abort sending using the being_sent info, in case it was active.
                 if let Some(info) = guard.being_sent.as_ref()
                     && info.transaction_id == handles.upload_file_txn
                 {
@@ -1139,8 +1137,7 @@ impl QueueStorage {
         //
         // - still stored as a dependent request,
         // - stored as a queued request, active (aka it's being sent).
-        // - stored as a queued request, not active yet (aka it's not being sent
-        //   yet),
+        // - stored as a queued request, not active yet (aka it's not being sent yet),
         //
         // We'll handle each of these cases one by one.
 

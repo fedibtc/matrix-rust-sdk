@@ -1885,13 +1885,12 @@ impl StateStore for SqliteStateStore {
                 //
                 // This is for compatibility reasons since:
                 //
-                // 1. Previously "Alice" and "alice" were considered to be
-                //    distinct display names, while we now consider them to be
-                //    the same so we need to merge the previously distinct
-                //    buckets of user IDs.
-                // 2. We can't do a migration to merge the previously distinct
-                //    buckets of user IDs since the display names itself are
-                //    hashed before they are persisted in the store.
+                // 1. Previously "Alice" and "alice" were considered to be distinct display
+                //    names, while we now consider them to be the same so we need to merge the
+                //    previously distinct buckets of user IDs.
+                // 2. We can't do a migration to merge the previously distinct buckets of user
+                //    IDs since the display names itself are hashed before they are persisted in
+                //    the store.
                 let raw =
                     (self.encode_key(keys::DISPLAY_NAME, display_name.as_raw_str()), display_name);
                 let normalized = display_name.as_normalized_str().map(|normalized| {

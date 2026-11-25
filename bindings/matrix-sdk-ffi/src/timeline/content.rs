@@ -512,6 +512,7 @@ impl From<&matrix_sdk_ui::timeline::AnyOtherStateEventContentChange> for OtherSt
             }
             Content::SpaceChild(_) => Self::SpaceChild,
             Content::SpaceParent(_) => Self::SpaceParent,
+            Content::RoomRetention(c) => Self::Custom { event_type: c.event_type().to_string() },
             Content::_Custom { event_type, .. } => Self::Custom { event_type: event_type.clone() },
         }
     }

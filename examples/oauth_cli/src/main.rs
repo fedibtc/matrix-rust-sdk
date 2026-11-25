@@ -446,10 +446,9 @@ impl OAuthCli {
             // Running state for a bit until we fail again, so we
             // need to track both failure state and running state,
             // hence `num_errors` and `num_running`:
-            // - if we failed and num_running was 1, then this is a failure
-            //   following a failure.
-            // - otherwise, we recovered from the failure and we can plain
-            //   continue.
+            // - if we failed and num_running was 1, then this is a failure following a
+            //   failure.
+            // - otherwise, we recovered from the failure and we can plain continue.
 
             let mut num_errors = 0;
             let mut num_running = 0;

@@ -680,8 +680,7 @@ async fn test_history_sharing_session_merging() -> Result<()> {
         .expect("Bob should see Charlie in the room");
     let event_id_2 = bob_send_test_event("Event 2").await;
 
-    // 6. Charlie can now decrypt both of Bob's messages, with authenticated
-    //    sender
+    // 6. Charlie can now decrypt both of Bob's messages, with authenticated sender
     let mut charlie_room_stream = charlie.encryption().room_keys_received_stream().await.unwrap();
     charlie.sync_once().instrument(charlie_span.clone()).await?;
 
@@ -1173,8 +1172,8 @@ async fn test_room_key_is_rotated_on_leave() -> Result<()> {
     // rotation.
     bob.sync_once().instrument(bob_span.clone()).await?;
 
-    // 5. Bob sends M2. Because key rotation should have been performed, this
-    //    should be using a fresh session that hasn't been shared with Charlie.
+    // 5. Bob sends M2. Because key rotation should have been performed, this should
+    //    be using a fresh session that hasn't been shared with Charlie.
     let (event_id_b, event_m2_session_id) = send_m2(&bob_room, &bob_span).await?;
 
     assert_ne!(event_m1_session_id, event_m2_session_id, "Session was not rotated");
@@ -1236,8 +1235,8 @@ async fn test_room_key_is_rotated_on_ban() -> Result<()> {
     // rotation.
     bob.sync_once().instrument(bob_span.clone()).await?;
 
-    // 5. Bob sends M2. Because key rotation should have been performed, this
-    //    should be using a fresh session that hasn't been shared with Charlie.
+    // 5. Bob sends M2. Because key rotation should have been performed, this should
+    //    be using a fresh session that hasn't been shared with Charlie.
     let (event_id_b, event_m2_session_id) = send_m2(&bob_room, &bob_span).await?;
 
     assert_ne!(event_m1_session_id, event_m2_session_id, "Session was not rotated");
@@ -1440,8 +1439,8 @@ async fn test_history_share_on_invite_room_key_rotation_with_shutdown() -> Resul
     // 5. Charlie leaves the room.
     charlie_room.leave().instrument(charlie_span.clone()).await?;
 
-    // 6. Bob starts back up, and syncs to learn about Charlie's departure,
-    //    which should trigger key rotation.
+    // 6. Bob starts back up, and syncs to learn about Charlie's departure, which
+    //    should trigger key rotation.
     let bob = SyncTokenAwareClient::new(
         TestClientBuilder::new("bob")
             .use_sqlite_dir(bob_sqlite_dir.path())
@@ -1459,8 +1458,8 @@ async fn test_history_share_on_invite_room_key_rotation_with_shutdown() -> Resul
 
     let bob_room = bob.join_room_by_id(alice_room.room_id()).instrument(bob_span.clone()).await?;
 
-    // 7. Bob sends M2. Because key rotation should have been performed, this
-    //    should be using a fresh session that hasn't been shared with Charlie.
+    // 7. Bob sends M2. Because key rotation should have been performed, this should
+    //    be using a fresh session that hasn't been shared with Charlie.
     let event_id_b = bob_room
         .send(RoomMessageEventContent::text_plain("Charlie is mean!"))
         .into_future()

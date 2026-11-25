@@ -813,8 +813,8 @@ async fn test_thread_poll_edit_reflects_in_summary() {
 async fn test_thread_filtering_for_sync() {
     // Make sure that:
     //
-    // - a live timeline that hides threaded events _will_ hide them (and only
-    //   keep the summary)
+    // - a live timeline that hides threaded events _will_ hide them (and only keep
+    //   the summary)
     // - a live timeline that shows threaded events will show them
     // - a thread timeline will show the threaded events
 
@@ -1608,8 +1608,8 @@ async fn test_read_receipts() {
     //
     // - an explicit read receipt for Alice on $3, which will move their read
     //   receipt to the latest event.
-    // - an explicit read receipt for Bob on $3, which will not do anything
-    //   (because of the implicit read receipt)
+    // - an explicit read receipt for Bob on $3, which will not do anything (because
+    //   of the implicit read receipt)
     server
         .sync_room(
             &client,

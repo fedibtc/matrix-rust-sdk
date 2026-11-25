@@ -315,8 +315,8 @@ async fn test_stale_local_echo_time_abort_edit() {
 
     // It is then sent. The timeline stream can be racy here:
     //
-    // - either the local echo is marked as sent *before*, and we receive an
-    //   update for this before the remote echo.
+    // - either the local echo is marked as sent *before*, and we receive an update
+    //   for this before the remote echo.
     // - or the remote echo comes up faster.
     //
     // We collect all diffs but we no longer check them. This is tested by unit
