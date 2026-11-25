@@ -68,7 +68,7 @@ rcgen = { version = "0.14.10", default-features = false }
 regex = { version = "1.13.1", default-features = false, features = ["std", "unicode-perl"] }
 reqwest = { version = "0.13.5", default-features = false }
 rmp-serde = { version = "1.3.1", default-features = false }
-ruma = { git = "https://github.com/fedibtc/ruma", tag = "ruma-0.17.0-fedi1", features = [
+ruma = { git = "https://github.com/fedibtc/ruma", rev = "9a7bbcfc38b7d598a55b27aa53d597240417e1d2", features = [
     "client-api-c",
     "compat-unset-avatar",
     "compat-upload-signatures",
