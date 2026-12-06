@@ -194,10 +194,7 @@ mod tests {
         app_content.call_intent = call_intent;
 
         let application = Application::Call(app_content);
-        let foci_preferred = vec![Focus::Livekit(LivekitFocus::new(
-            "my_call_foci_alias".to_owned(),
-            "https://lk.org".to_owned(),
-        ))];
+        let foci_preferred = vec![legacy_livekit_focus()];
         let focus_active = ActiveFocus::Livekit(ActiveLivekitFocus::new());
 
         let (content, state_key) = match init_data {
@@ -233,16 +230,20 @@ mod tests {
             .into()
     }
 
+    #[allow(deprecated)]
+    fn legacy_livekit_focus() -> Focus {
+        let mut focus = LivekitFocus::with_service_url("https://lk.org".to_owned());
+        focus.alias = Some("my_call_foci_alias".to_owned());
+        Focus::Livekit(focus)
+    }
+
     fn foci_and_application() -> (Application, Vec<Focus>) {
         (
             Application::Call(CallApplicationContent::new(
                 "my_call_id_1".to_owned(),
                 ruma::events::call::member::CallScope::Room,
             )),
-            vec![Focus::Livekit(LivekitFocus::new(
-                "my_call_foci_alias".to_owned(),
-                "https://lk.org".to_owned(),
-            ))],
+            vec![legacy_livekit_focus()],
         )
     }
 
@@ -333,6 +334,39 @@ mod tests {
             &[User::Carol, User::Carol, User::Bob],
         );
         assert!(room_session.has_active_room_call());
+    }
+
+    /// Element Call writes this membership when it publishes on an `m.livekit`
+    /// transport: the focus names the SFU by `url`, without `livekit_alias` or
+    /// `livekit_service_url`.
+    #[test]
+    fn test_membership_with_an_sfu_url_focus_is_in_the_call() {
+        let (_, room) = make_room_test_helper(RoomState::Joined);
+        let bob: &ruma::UserId = User::Bob.into();
+        let now = timestamp(0);
+        let event: Raw<AnySyncStateEvent> = serde_json::from_value(serde_json::json!({
+            "type": "org.matrix.msc3401.call.member",
+            "state_key": format!("_{bob}_DEVICE_0_m.call"),
+            "sender": bob,
+            "event_id": "$sfu_url_focus",
+            "origin_server_ts": now,
+            "content": {
+                "application": "m.call",
+                "call_id": "",
+                "device_id": "DEVICE_0",
+                "expires": 14_400_000,
+                "foci_preferred": [{ "type": "livekit", "url": "wss://sfu.example.org" }],
+                "focus_active": { "focus_selection": "multi_sfu", "type": "livekit" },
+                "m.call.intent": "audio",
+                "membershipID": format!("{bob}:DEVICE_0"),
+                "scope": "m.room",
+            },
+        }))
+        .unwrap();
+
+        receive_state_events(&room, vec![event]);
+
+        assert_eq!(room.active_room_call_participants(), &[User::Bob]);
     }
 
     #[test]

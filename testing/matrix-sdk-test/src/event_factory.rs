@@ -1840,10 +1840,12 @@ impl EventBuilder<RtcNotificationEventContent> {
 
 impl EventBuilder<CallMemberEventContent> {
     /// Sets the livekit focus to the call membership event
+    #[allow(deprecated)]
     pub fn set_livekit_focus(mut self, alias: String, service_url: String) -> Self {
         if let CallMemberEventContent::SessionContent(session_data) = &mut self.content {
-            session_data.foci_preferred =
-                vec![Focus::Livekit(LivekitFocus::new(alias, service_url))];
+            let mut focus = LivekitFocus::with_service_url(service_url);
+            focus.alias = Some(alias);
+            session_data.foci_preferred = vec![Focus::Livekit(focus)];
         } else {
             panic!("focus() called on a non-SessionContent call member event");
         }
