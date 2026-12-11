@@ -1560,6 +1560,41 @@ impl BeingSentInfo {
     }
 }
 
+/// A redaction a user asked for while its event was being sent, now that the
+/// event is sent.
+struct SentEventRedaction {
+    /// The dependent request's own transaction id, also the redaction's.
+    own_transaction_id: ChildTransactionId,
+    /// The sent event to redact.
+    event_id: OwnedEventId,
+    reason: Option<String>,
+}
+
+impl SentEventRedaction {
+    /// The redaction a dependent request asks for, if it's a redaction of a
+    /// sent event.
+    fn of(dependent: &DependentQueuedRequest) -> Option<Result<Self, RoomSendQueueError>> {
+        let reason = match &dependent.kind {
+            DependentQueuedRequestKind::RedactEvent => None,
+            DependentQueuedRequestKind::RedactEventWithReason { reason } => reason.clone(),
+            _ => return None,
+        };
+        let parent_key = dependent.parent_key.clone()?;
+        Some(
+            parent_key
+                .into_event_id()
+                .map(|event_id| Self {
+                    own_transaction_id: dependent.own_transaction_id.clone(),
+                    event_id,
+                    reason,
+                })
+                .ok_or(RoomSendQueueError::StorageError(
+                    RoomSendQueueStorageError::InvalidParentKey,
+                )),
+        )
+    }
+}
+
 /// A specialized lock that guards both against the state store and the
 /// [`Self::being_sent`] data.
 #[derive(Clone)]
@@ -2606,56 +2641,26 @@ impl QueueStorage {
                 }
             }
 
-            kind @ (DependentQueuedRequestKind::RedactEvent
-            | DependentQueuedRequestKind::RedactEventWithReason { .. }) => {
-                let reason = match kind {
-                    DependentQueuedRequestKind::RedactEventWithReason { reason } => reason,
-                    // The legacy variant carries no reason.
-                    _ => None,
-                };
+            DependentQueuedRequestKind::RedactEvent
+            | DependentQueuedRequestKind::RedactEventWithReason { .. } => {
+                if parent_key.is_some() {
+                    // The parent event has been sent; `apply_dependent_requests`
+                    // sends the redaction once it has released the store lock.
+                    return Ok(false);
+                }
 
-                if let Some(parent_key) = parent_key {
-                    let Some(event_id) = parent_key.into_event_id() else {
-                        return Err(RoomSendQueueError::StorageError(
-                            RoomSendQueueStorageError::InvalidParentKey,
-                        ));
-                    };
+                // The parent event is still local (sending must have failed);
+                // redact the local echo.
+                let removed = store
+                    .remove_send_queue_request(
+                        &self.room_id,
+                        &dependent_request.parent_transaction_id,
+                    )
+                    .await
+                    .map_err(RoomSendQueueStorageError::StateStoreError)?;
 
-                    // The parent event has been sent; send a redaction.
-                    let room = client
-                        .get_room(&self.room_id)
-                        .ok_or(RoomSendQueueError::RoomDisappeared)?;
-
-                    // Ideally we'd use the send queue to send the redaction,
-                    // but the protocol has changed the shape of a
-                    // room.redaction after v11, so keep it simple and try once
-                    // here.
-
-                    if let Err(err) = room
-                        .redact(
-                            &event_id,
-                            reason.as_deref(),
-                            Some(dependent_request.own_transaction_id.into()),
-                        )
-                        .await
-                    {
-                        warn!("error when sending a redact for {event_id}: {err}");
-                        return Ok(false);
-                    }
-                } else {
-                    // The parent event is still local (sending must have
-                    // failed); redact the local echo.
-                    let removed = store
-                        .remove_send_queue_request(
-                            &self.room_id,
-                            &dependent_request.parent_transaction_id,
-                        )
-                        .await
-                        .map_err(RoomSendQueueStorageError::StateStoreError)?;
-
-                    if !removed {
-                        warn!("missing local echo upon dependent redact");
-                    }
+                if !removed {
+                    warn!("missing local echo upon dependent redact");
                 }
             }
 
@@ -2802,8 +2807,21 @@ impl QueueStorage {
             num_initial_dependent_requests, "starting handling of dependent requests"
         );
 
+        // Redactions of sent events wait on the server, and every new request
+        // in the room waits on the store lock, so they're sent once it's
+        // released.
+        let mut redactions = Vec::new();
+
         for dependent in canonicalized_dependent_requests {
             let dependent_id = dependent.own_transaction_id.clone();
+
+            if let Some(redaction) = SentEventRedaction::of(&dependent) {
+                match redaction {
+                    Ok(redaction) => redactions.push(redaction),
+                    Err(err) => warn!("error when applying single dependent request: {err}"),
+                }
+                continue;
+            }
 
             match self.try_apply_single_dependent_request(&client, dependent, new_updates).await {
                 Ok(should_remove) => {
@@ -2830,7 +2848,46 @@ impl QueueStorage {
             "stopped handling dependent request"
         );
 
+        drop(guard);
+
+        for redaction in redactions {
+            self.send_redaction_of_sent_event(&client, redaction).await;
+        }
+
         Ok(())
+    }
+
+    /// Sends the redaction a user asked for while its event was being sent,
+    /// and forgets it once the server has it. It's sent once, like the other
+    /// dependent requests are applied, and tried again on the next pass of the
+    /// sending task when it fails.
+    async fn send_redaction_of_sent_event(&self, client: &Client, redaction: SentEventRedaction) {
+        let SentEventRedaction { own_transaction_id, event_id, reason } = redaction;
+
+        let Some(room) = client.get_room(&self.room_id) else {
+            warn!("room disappeared before sending a redact for {event_id}");
+            return;
+        };
+
+        if let Err(err) =
+            room.redact(&event_id, reason.as_deref(), Some(own_transaction_id.clone().into())).await
+        {
+            warn!("error when sending a redact for {event_id}: {err}");
+            return;
+        }
+
+        let guard = self.store.lock().await;
+        let removed = match guard.client() {
+            Ok(client) => client
+                .state_store()
+                .remove_dependent_queued_request(&self.room_id, &own_transaction_id)
+                .await
+                .map_err(RoomSendQueueStorageError::StateStoreError),
+            Err(err) => Err(err),
+        };
+        if let Err(err) = removed {
+            warn!("couldn't forget the sent redact for {event_id}: {err}");
+        }
     }
 
     /// Remove a single dependent request from storage.
