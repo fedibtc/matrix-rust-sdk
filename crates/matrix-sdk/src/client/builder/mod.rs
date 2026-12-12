@@ -134,6 +134,8 @@ pub struct ClientBuilder {
     #[cfg(feature = "e2e-encryption")]
     decryption_settings: DecryptionSettings,
     #[cfg(feature = "e2e-encryption")]
+    cross_signing_secret_sharing_enabled: bool,
+    #[cfg(feature = "e2e-encryption")]
     enable_share_history_on_invite: bool,
     enable_automatic_back_pagination: bool,
     enable_event_cache: bool,
@@ -176,6 +178,8 @@ impl ClientBuilder {
             decryption_settings: DecryptionSettings {
                 sender_device_trust_requirement: TrustRequirement::Untrusted,
             },
+            #[cfg(feature = "e2e-encryption")]
+            cross_signing_secret_sharing_enabled: true,
             #[cfg(feature = "e2e-encryption")]
             enable_share_history_on_invite: true,
             enable_automatic_back_pagination: false,
@@ -568,6 +572,20 @@ impl ClientBuilder {
         self
     }
 
+    /// Configure whether the [`Client`] should respond to incoming
+    /// `m.secret.request` messages for private cross-signing keys
+    /// (`m.cross_signing.master`, `m.cross_signing.self_signing`,
+    /// `m.cross_signing.user_signing`).
+    ///
+    /// Enabled (`true`) by default. When set to `false`, incoming requests for
+    /// private cross-signing keys are refused, while other secrets (such as
+    /// `m.megolm_backup.v1`) and explicit secret pushes remain unaffected.
+    #[cfg(feature = "e2e-encryption")]
+    pub fn with_cross_signing_secret_sharing(mut self, enabled: bool) -> Self {
+        self.cross_signing_secret_sharing_enabled = enabled;
+        self
+    }
+
     /// Whether to enable the experimental support for sending and receiving
     /// encrypted room history on invite, per [MSC4268].
     ///
@@ -692,6 +710,8 @@ impl ClientBuilder {
             {
                 client.room_key_recipient_strategy = self.room_key_recipient_strategy;
                 client.decryption_settings = self.decryption_settings;
+                client.cross_signing_secret_sharing_enabled =
+                    self.cross_signing_secret_sharing_enabled;
             }
 
             #[cfg(feature = "experimental-x509-identity-verification")]

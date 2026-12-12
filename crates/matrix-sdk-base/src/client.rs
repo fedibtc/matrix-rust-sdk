@@ -139,6 +139,11 @@ pub struct BaseClient {
     #[cfg(feature = "e2e-encryption")]
     pub decryption_settings: DecryptionSettings,
 
+    /// Whether the `OlmMachine` should respond to incoming `m.secret.request`
+    /// messages for private cross-signing keys.
+    #[cfg(feature = "e2e-encryption")]
+    pub cross_signing_secret_sharing_enabled: bool,
+
     /// If the client should handle verification events received when syncing.
     #[cfg(feature = "e2e-encryption")]
     pub handle_verification_events: bool,
@@ -233,6 +238,8 @@ impl BaseClient {
                 sender_device_trust_requirement: TrustRequirement::Untrusted,
             },
             #[cfg(feature = "e2e-encryption")]
+            cross_signing_secret_sharing_enabled: true,
+            #[cfg(feature = "e2e-encryption")]
             handle_verification_events: true,
             #[cfg(all(feature = "e2e-encryption", feature = "unstable-msc4354"))]
             sticky_redecryptor: Default::default(),
@@ -274,6 +281,7 @@ impl BaseClient {
             global_profile_updates_sender: broadcast::Sender::new(16),
             room_key_recipient_strategy: self.room_key_recipient_strategy.clone(),
             decryption_settings: self.decryption_settings.clone(),
+            cross_signing_secret_sharing_enabled: self.cross_signing_secret_sharing_enabled,
             handle_verification_events,
             #[cfg(feature = "unstable-msc4354")]
             sticky_redecryptor: Default::default(),
@@ -436,7 +444,8 @@ impl BaseClient {
         // because we suspect it has stale data.
         let builder = OlmMachineBuilder::new(&session_meta.user_id, &session_meta.device_id)
             .with_crypto_store(self.crypto_store.clone())
-            .with_custom_account(custom_account);
+            .with_custom_account(custom_account)
+            .with_cross_signing_secret_sharing(self.cross_signing_secret_sharing_enabled);
 
         #[cfg(feature = "experimental-x509-identity-verification")]
         let builder = builder
