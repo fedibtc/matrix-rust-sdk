@@ -152,6 +152,10 @@ pub struct OlmMachineBuilder {
     /// Optional X509 signer to be used for signing our own identity.
     #[cfg(feature = "experimental-x509-identity-verification")]
     x509_signer: Option<X509Signer>,
+
+    /// Whether the built [`OlmMachine`] should respond to incoming
+    /// `m.secret.request` messages for private cross-signing keys.
+    cross_signing_secret_sharing_enabled: bool,
 }
 
 impl OlmMachineBuilder {
@@ -167,6 +171,7 @@ impl OlmMachineBuilder {
             x509_verifier: None,
             #[cfg(feature = "experimental-x509-identity-verification")]
             x509_signer: None,
+            cross_signing_secret_sharing_enabled: true,
         }
     }
 
@@ -209,6 +214,17 @@ impl OlmMachineBuilder {
     #[cfg(feature = "experimental-x509-identity-verification")]
     pub fn with_x509_signer(mut self, x509_signer: Option<Arc<dyn RawX509Signer>>) -> Self {
         self.x509_signer = x509_signer.map(X509Signer::new);
+        self
+    }
+
+    /// Configure whether the [`OlmMachine`] should respond to incoming
+    /// `m.secret.request` messages for private cross-signing keys
+    /// (`m.cross_signing.master`, `m.cross_signing.self_signing`,
+    /// `m.cross_signing.user_signing`).
+    ///
+    /// Enabled (`true`) by default.
+    pub fn with_cross_signing_secret_sharing(mut self, enabled: bool) -> Self {
+        self.cross_signing_secret_sharing_enabled = enabled;
         self
     }
 
@@ -328,14 +344,19 @@ impl OlmMachine {
             self.store().x509_signer().cloned(),
         );
 
-        Ok(Self::new_helper(
+        let machine = Self::new_helper(
             device_id,
             store,
             verification_machine,
             identity_manager,
             self.store().private_identity(),
             None,
-        ))
+        );
+        machine.set_cross_signing_secret_sharing_enabled(
+            self.is_cross_signing_secret_sharing_enabled(),
+        );
+
+        Ok(machine)
     }
 
     fn new_helper_prelude(
@@ -416,6 +437,7 @@ impl OlmMachine {
             x509_verifier,
             #[cfg(feature = "experimental-x509-identity-verification")]
             x509_signer,
+            cross_signing_secret_sharing_enabled,
         } = builder;
 
         Span::current()
@@ -524,14 +546,17 @@ impl OlmMachine {
         // migration mechanism (at the store wrapper layer).
         Self::migration_post_verified_latch_support(&store, &identity_manager).await?;
 
-        Ok(Self::new_helper(
+        let machine = Self::new_helper(
             &device_id,
             store,
             verification_machine,
             identity_manager,
             identity,
             maybe_backup_key,
-        ))
+        );
+        machine.set_cross_signing_secret_sharing_enabled(cross_signing_secret_sharing_enabled);
+
+        Ok(machine)
     }
 
     // The sdk now support verified identity change detection. This introduces a
@@ -638,6 +663,27 @@ impl OlmMachine {
     /// See also [`OlmMachine::set_room_key_forwarding_enabled`].
     pub fn is_room_key_forwarding_enabled(&self) -> bool {
         self.inner.key_request_machine.is_room_key_forwarding_enabled()
+    }
+
+    /// Enable or disable responding to incoming `m.secret.request` messages for
+    /// private cross-signing keys (`m.cross_signing.master`,
+    /// `m.cross_signing.self_signing`, `m.cross_signing.user_signing`).
+    ///
+    /// Enabled (`true`) by default. When disabled, incoming requests for
+    /// private cross-signing keys are refused, while other secrets (such as
+    /// `m.megolm_backup.v1`) and explicit secret pushes remain unaffected.
+    ///
+    /// See also [`OlmMachine::is_cross_signing_secret_sharing_enabled`].
+    pub fn set_cross_signing_secret_sharing_enabled(&self, enable: bool) {
+        self.inner.key_request_machine.set_cross_signing_secret_sharing_enabled(enable)
+    }
+
+    /// Is responding to incoming `m.secret.request` messages for private
+    /// cross-signing keys enabled?
+    ///
+    /// See also [`OlmMachine::set_cross_signing_secret_sharing_enabled`].
+    pub fn is_cross_signing_secret_sharing_enabled(&self) -> bool {
+        self.inner.key_request_machine.is_cross_signing_secret_sharing_enabled()
     }
 
     /// Get the outgoing requests that need to be sent out.
