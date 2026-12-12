@@ -90,6 +90,11 @@ pub(crate) struct GossipMachineInner {
     /// Whether we should send out `m.room_key_request` messages.
     room_key_requests_enabled: AtomicBool,
 
+    /// Whether we should respond to incoming `m.secret.request` messages for
+    /// private cross-signing keys (`m.cross_signing.master`,
+    /// `m.cross_signing.self_signing`, `m.cross_signing.user_signing`).
+    cross_signing_secret_sharing_enabled: AtomicBool,
+
     identity_manager: IdentityManager,
 }
 
@@ -106,6 +111,8 @@ impl GossipMachine {
         let room_key_requests_enabled =
             AtomicBool::new(cfg!(feature = "automatic-room-key-forwarding"));
 
+        let cross_signing_secret_sharing_enabled = AtomicBool::new(true);
+
         Self {
             inner: Arc::new(GossipMachineInner {
                 store,
@@ -117,6 +124,7 @@ impl GossipMachine {
                 users_for_key_claim,
                 room_key_forwarding_enabled,
                 room_key_requests_enabled,
+                cross_signing_secret_sharing_enabled,
                 identity_manager,
             }),
         }
@@ -146,6 +154,18 @@ impl GossipMachine {
     /// decryption failure.
     pub fn are_room_key_requests_enabled(&self) -> bool {
         self.inner.room_key_requests_enabled.load(Ordering::SeqCst)
+    }
+
+    /// Configure whether we should respond to incoming `m.secret.request`
+    /// messages for private cross-signing keys.
+    pub fn set_cross_signing_secret_sharing_enabled(&self, enabled: bool) {
+        self.inner.cross_signing_secret_sharing_enabled.store(enabled, Ordering::SeqCst)
+    }
+
+    /// Query whether we should respond to incoming `m.secret.request` messages
+    /// for private cross-signing keys.
+    pub fn is_cross_signing_secret_sharing_enabled(&self) -> bool {
+        self.inner.cross_signing_secret_sharing_enabled.load(Ordering::SeqCst)
     }
 
     /// Load stored outgoing requests that were not yet sent out.
@@ -400,6 +420,23 @@ impl GossipMachine {
                 return Ok(None);
             }
         };
+
+        if !self.is_cross_signing_secret_sharing_enabled()
+            && matches!(
+                secret_name,
+                SecretName::CrossSigningMasterKey
+                    | SecretName::CrossSigningSelfSigningKey
+                    | SecretName::CrossSigningUserSigningKey
+            )
+        {
+            info!(
+                user_id = ?event.sender,
+                device_id = ?event.content.requesting_device_id,
+                ?secret_name,
+                "Received a cross-signing secret request, but cross-signing secret sharing is disabled",
+            );
+            return Ok(None);
+        }
 
         let content = if let Some(secret) = self.inner.store.export_secret(secret_name).await? {
             SecretSendContent::new(event.content.request_id.to_owned(), secret)
@@ -2099,6 +2136,125 @@ mod tests {
             alice_machine.collect_incoming_key_requests(&alice_cache).await.unwrap();
         }
         assert!(!alice_machine.inner.outgoing_requests.read().is_empty());
+    }
+
+    #[async_test]
+    async fn test_cross_signing_secret_sharing_disabled() {
+        use crate::{OlmMachineBuilder, store::types::BackupDecryptionKey};
+
+        let alice_machine = get_machine_test_helper().await;
+        assert!(alice_machine.is_cross_signing_secret_sharing_enabled());
+        alice_machine.set_cross_signing_secret_sharing_enabled(false);
+        assert!(!alice_machine.is_cross_signing_secret_sharing_enabled());
+
+        // Populate full private cross-signing keys AND a backup recovery key.
+        alice_machine.inner.store.reset_cross_signing_identity().await;
+        let decryption_key = BackupDecryptionKey::new();
+        alice_machine
+            .inner
+            .store
+            .save_changes(Changes {
+                backup_decryption_key: Some(decryption_key),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // Set up a verified own device with an established Olm session.
+        let mut second_account = alice_2_account();
+        let alice_device = DeviceData::from_account(&second_account);
+        alice_device.set_trust_state(LocalTrust::Verified);
+
+        // Also set up a third verified own device WITHOUT an Olm session.
+        let third_account = Account::with_device_id(alice_id(), device_id!("THIRDDEVICE"));
+        let third_device = DeviceData::from_account(&third_account);
+        third_device.set_trust_state(LocalTrust::Verified);
+
+        alice_machine.inner.store.save_device_data(&[alice_device, third_device]).await.unwrap();
+
+        let alice_session = alice_machine
+            .inner
+            .store
+            .with_transaction(async |tr| {
+                let alice_account = tr.account().await?;
+                let (alice_session, _) =
+                    alice_account.create_session_for_test_helper(&mut second_account).await;
+                Ok(alice_session)
+            })
+            .await
+            .unwrap();
+        alice_machine.inner.store.save_sessions(&[alice_session]).await.unwrap();
+
+        // Request all three private cross-signing keys from the verified own device.
+        for (i, secret_name) in [
+            SecretName::CrossSigningMasterKey,
+            SecretName::CrossSigningSelfSigningKey,
+            SecretName::CrossSigningUserSigningKey,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let event = RumaToDeviceEvent::new(
+                alice_id().to_owned(),
+                ToDeviceSecretRequestEventContent::new(
+                    RequestAction::Request(SecretRequestAction::new(secret_name)),
+                    second_account.device_id().into(),
+                    format!("cs_request_{i}").into(),
+                ),
+            );
+            alice_machine.receive_incoming_secret_request(&event);
+        }
+
+        // Also request the master key from the verified own device without an Olm session.
+        let no_session_event = RumaToDeviceEvent::new(
+            alice_id().to_owned(),
+            ToDeviceSecretRequestEventContent::new(
+                RequestAction::Request(SecretRequestAction::new(
+                    SecretName::CrossSigningMasterKey,
+                )),
+                third_account.device_id().into(),
+                "cs_request_no_session".into(),
+            ),
+        );
+        alice_machine.receive_incoming_secret_request(&no_session_event);
+
+        {
+            let alice_cache = alice_machine.inner.store.cache().await.unwrap();
+            alice_machine.collect_incoming_key_requests(&alice_cache).await.unwrap();
+        }
+
+        // ZERO outgoing requests (no m.secret.send, no /keys/claim) and empty wait_queue.
+        assert!(alice_machine.inner.outgoing_requests.read().is_empty());
+        assert!(alice_machine.outgoing_to_device_requests().await.unwrap().is_empty());
+        assert!(alice_machine.inner.wait_queue.is_empty());
+        assert!(alice_machine.inner.users_for_key_claim.read().is_empty());
+
+        // Meanwhile, requesting m.megolm_backup.v1 from the verified own device still works.
+        let backup_event = RumaToDeviceEvent::new(
+            alice_id().to_owned(),
+            ToDeviceSecretRequestEventContent::new(
+                RequestAction::Request(SecretRequestAction::new(SecretName::RecoveryKey)),
+                second_account.device_id().into(),
+                "backup_request".into(),
+            ),
+        );
+        alice_machine.receive_incoming_secret_request(&backup_event);
+        {
+            let alice_cache = alice_machine.inner.store.cache().await.unwrap();
+            alice_machine.collect_incoming_key_requests(&alice_cache).await.unwrap();
+        }
+
+        let requests = alice_machine.outgoing_to_device_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].request().to_device().is_some());
+
+        // Verify OlmMachineBuilder propagates the setting.
+        let olm_machine = OlmMachineBuilder::new(alice_id(), alice_device_id())
+            .with_cross_signing_secret_sharing(false)
+            .build()
+            .await
+            .unwrap();
+        assert!(!olm_machine.is_cross_signing_secret_sharing_enabled());
     }
 
     #[async_test]
