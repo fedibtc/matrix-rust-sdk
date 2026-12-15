@@ -28,7 +28,8 @@ use indexed_db_futures::{
 };
 use matrix_sdk_base::{
     MinimalRoomMemberEvent, ROOM_VERSION_FALLBACK, ROOM_VERSION_RULES_FALLBACK, RoomInfo,
-    RoomMemberships, StateStoreDataKey, StateStoreDataValue, ThreadSubscriptionCatchupToken,
+    RoomMemberships, RoomState, StateStoreDataKey, StateStoreDataValue,
+    ThreadSubscriptionCatchupToken,
     deserialized_responses::{DisplayName, RawAnySyncOrStrippedState},
     store::{
         ChildTransactionId, ComposerDraft, DependentQueuedRequest, DependentQueuedRequestKind,
@@ -797,7 +798,7 @@ impl_state_store!({
         }
 
         if !changes.room_infos.is_empty() {
-            stores.insert(keys::ROOM_INFOS);
+            stores.extend([keys::ROOM_INFOS, keys::STRIPPED_ROOM_STATE, keys::STRIPPED_USER_IDS]);
         }
 
         if !changes.stripped_state.is_empty() {
@@ -886,7 +887,12 @@ impl_state_store!({
                             .put(&self.serialize_value(&raw_event)?)
                             .with_key(key.clone())
                             .build()?;
-                        stripped_state.delete(&key).build()?;
+                        stripped_state
+                            .delete(&self.encode_key(
+                                keys::STRIPPED_ROOM_STATE,
+                                (room, event_type, state_key),
+                            ))
+                            .build()?;
 
                         if *event_type == StateEventType::RoomMember {
                             let event =
@@ -932,6 +938,19 @@ impl_state_store!({
                     .put(&self.serialize_value(&room_info)?)
                     .with_key(self.encode_key(keys::ROOM_INFOS, room_id))
                     .build()?;
+
+                // Only invited and knocked rooms have stripped state. Once we
+                // joined or left the room, it would only shadow the room's
+                // real state, so drop it, as the SQLite store does.
+                if !matches!(room_info.state(), RoomState::Invited | RoomState::Knocked) {
+                    for store_name in [keys::STRIPPED_ROOM_STATE, keys::STRIPPED_USER_IDS] {
+                        let store = tx.object_store(store_name)?;
+                        let range = self.encode_to_range(store_name, room_id);
+                        for key in store.get_all_keys::<JsValue>().with_query(&range).await? {
+                            store.delete(&key?).build()?;
+                        }
+                    }
+                }
             }
         }
 

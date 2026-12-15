@@ -54,7 +54,7 @@ use super::{
 };
 use crate::{
     RoomInfo, RoomMemberships, RoomState, StateChanges, StateStoreDataKey, StateStoreDataValue,
-    deserialized_responses::MemberEvent,
+    deserialized_responses::{MemberEvent, RawAnySyncOrStrippedState},
     store::{
         ChildTransactionId, QueueWedgeError, SerializableEventContent, StateStoreExt,
         StoredThreadSubscription, ThreadSubscriptionStatus,
@@ -98,6 +98,9 @@ pub trait StateStoreIntegrationTests {
     async fn test_stripped_non_stripped(&self) -> TestResult;
     /// Test that a stripped room keeps its stripped state across saves.
     async fn test_stripped_state_is_kept_across_saves(&self) -> TestResult;
+    /// Test that joining a room drops its stripped state, which would
+    /// otherwise shadow the room's real state.
+    async fn test_joining_drops_stripped_state(&self) -> TestResult;
     /// Test that a room info only save doesn't drop the room's data.
     async fn test_room_info_only_save_keeps_room_data(&self) -> TestResult;
     /// Test room removal.
@@ -1163,6 +1166,93 @@ impl StateStoreIntegrationTests for DynStateStore {
                 self.get_user_ids(room_id, RoomMemberships::empty()).await?,
                 vec![user_id.to_owned()],
                 "{room_state:?}: the stripped member must still be listed"
+            );
+        }
+
+        Ok(())
+    }
+
+    async fn test_joining_drops_stripped_state(&self) -> TestResult {
+        let user_id = user_id();
+
+        // We are invited: the server sends the room's stripped state.
+        let invited = |room_id: &RoomId| {
+            let mut changes = StateChanges::default();
+            changes.add_stripped_member(
+                room_id,
+                user_id,
+                custom_stripped_membership_event(user_id),
+            );
+            let f = EventFactory::new().sender(user_id).room(room_id);
+            let name_raw: Raw<AnyStrippedStateEvent> = f.room_name("invite name").into();
+            let topic_raw: Raw<AnyStrippedStateEvent> = f.room_topic("invite topic").into();
+            for raw in [name_raw, topic_raw] {
+                let event = RawStateEventWithKeys::try_from_raw_state_event(raw).unwrap();
+                changes
+                    .stripped_state
+                    .entry(room_id.to_owned())
+                    .or_default()
+                    .entry(event.event_type)
+                    .or_default()
+                    .insert(event.state_key, event.raw);
+            }
+            changes.add_room(RoomInfo::new(room_id, RoomState::Invited));
+            changes
+        };
+        // We join: the server sends the room's real state.
+        let joined = |room_id: &RoomId| {
+            let mut changes = StateChanges::default();
+            changes
+                .state
+                .entry(room_id.to_owned())
+                .or_default()
+                .entry(StateEventType::RoomMember)
+                .or_default()
+                .insert(user_id.into(), membership_event().cast());
+            let f = EventFactory::new().sender(user_id).room(room_id);
+            let name_raw: Raw<AnySyncStateEvent> = f.room_name("room name").into();
+            let name_event = name_raw.deserialize().unwrap();
+            changes.add_state_event(room_id, name_event, name_raw);
+            changes.add_room(RoomInfo::new(room_id, RoomState::Joined));
+            changes
+        };
+
+        // Joining an invite.
+        let joined_invite = room_id!("!test_joining_drops_stripped_state:localhost");
+        self.save_changes(&invited(joined_invite)).await?;
+        self.save_changes(&joined(joined_invite)).await?;
+
+        // A store that kept the invite's stripped state after the room's real
+        // state arrived: the next save of the joined room drops it.
+        let kept = room_id!("!test_joining_drops_kept_stripped_state:localhost");
+        self.save_changes(&invited(kept)).await?;
+        let mut changes = joined(kept);
+        changes.add_room(RoomInfo::new(kept, RoomState::Invited));
+        self.save_changes(&changes).await?;
+        let mut changes = StateChanges::default();
+        changes.add_room(RoomInfo::new(kept, RoomState::Joined));
+        self.save_changes(&changes).await?;
+
+        for (room_id, what) in [(joined_invite, "join"), (kept, "later save")] {
+            let name = self
+                .get_state_event(room_id, StateEventType::RoomName, "")
+                .await?
+                .expect("the room name must be saved");
+            assert_matches!(
+                name,
+                RawAnySyncOrStrippedState::Sync(_),
+                "{what}: the real room name must not be shadowed by the invite's"
+            );
+            let member_event =
+                self.get_member_event(room_id, user_id).await?.unwrap().deserialize()?;
+            assert_matches!(
+                member_event,
+                MemberEvent::Sync(_),
+                "{what}: the real member must not be shadowed by the invite's"
+            );
+            assert!(
+                self.get_state_event(room_id, StateEventType::RoomTopic, "").await?.is_none(),
+                "{what}: the invite's topic must be dropped"
             );
         }
 
@@ -2554,6 +2644,12 @@ macro_rules! statestore_integration_tests {
             async fn test_stripped_state_is_kept_across_saves() -> TestResult {
                 let store = get_store().await?.into_state_store();
                 store.test_stripped_state_is_kept_across_saves().await
+            }
+
+            #[async_test]
+            async fn test_joining_drops_stripped_state() -> TestResult {
+                let store = get_store().await?.into_state_store();
+                store.test_joining_drops_stripped_state().await
             }
 
             #[async_test]
