@@ -702,8 +702,20 @@ async fn test_is_direct() {
     assert!(room.direct_targets().is_empty());
     assert!(!room.is_direct().await.unwrap());
 
-    // Set the room as direct.
+    // Set the room as direct. The server's `m.direct` has a room that `/sync`
+    // has not brought yet: it must be kept.
+    let carl = "@carl:example.org";
+    let other_dm = "!other_dm:localhost";
+    Mock::given(method("GET"))
+        .and(path_regex(format!("^/_matrix/client/r0/user/{own_user_id}/account_data/m.direct$")))
+        .and(header("authorization", "Bearer 1234"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ carl: [other_dm] })))
+        .expect(1)
+        .named("get_direct")
+        .mount(&server)
+        .await;
     let direct_content = json!({
+        carl: [other_dm],
         User::Bob: [*DEFAULT_TEST_ROOM_ID],
     });
 

@@ -1860,10 +1860,16 @@ impl Room {
     pub async fn set_is_direct(&self, is_direct: bool) -> Result<()> {
         let user_id = self.client.user_id().ok_or(Error::AuthenticationRequired)?;
 
+        // Read, update and store `m.direct` as `Account::mark_as_dm` does: under
+        // its lock, and from the server, since the copy that `/sync` stored
+        // can lack a room marked moments ago. Writing back an outdated copy
+        // would drop that room from `m.direct`.
+        let _guard = self.client.locks().mark_as_dm_lock.lock().await;
+
         let mut content = self
             .client
             .account()
-            .account_data::<DirectEventContent>()
+            .fetch_account_data_static::<DirectEventContent>()
             .await?
             .map(|c| c.deserialize())
             .transpose()?

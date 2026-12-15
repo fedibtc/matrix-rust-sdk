@@ -16,7 +16,7 @@ use strass::assert_let;
 use tokio::task::yield_now;
 use wiremock::{
     Mock, ResponseTemplate,
-    matchers::{header, method, path, path_regex},
+    matchers::{body_json, header, method, path, path_regex},
 };
 
 use crate::{logged_in_client_with_server, mock_sync};
@@ -213,9 +213,22 @@ async fn test_forget_direct_room() {
         .mount(&server)
         .await;
 
+    Mock::given(method("GET"))
+        .and(path(format!("/_matrix/client/r0/user/{user_id}/account_data/m.direct")))
+        .and(header("authorization", "Bearer 1234"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ invited_user_id: [*DEFAULT_TEST_ROOM_ID] })),
+        )
+        .named("get_mdirect")
+        .expect(1)
+        .mount(&server)
+        .await;
+
     Mock::given(method("PUT"))
         .and(path(format!("/_matrix/client/r0/user/{user_id}/account_data/m.direct")))
         .and(header("authorization", "Bearer 1234"))
+        .and(body_json(json!({})))
         .respond_with(ResponseTemplate::new(200).set_body_json(&*test_json::EMPTY))
         .named("set_mdirect")
         .expect(1)
