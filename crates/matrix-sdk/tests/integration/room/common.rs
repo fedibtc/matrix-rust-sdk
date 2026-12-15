@@ -1,5 +1,6 @@
 use std::{assert_matches, collections::BTreeMap, iter, ops::Not, time::Duration};
 
+use futures_util::future::join;
 use js_int::uint;
 use matrix_sdk::{
     RoomDisplayName, RoomMemberships,
@@ -9,19 +10,24 @@ use matrix_sdk::{
 };
 use matrix_sdk_base::DmRoomDefinition;
 use matrix_sdk_test::{
-    BOB, DEFAULT_TEST_ROOM_ID, JoinedRoomBuilder, LeftRoomBuilder, SyncResponseBuilder, User,
-    async_test, bulk_room_members, event_factory::EventFactory, test_json,
+    BOB, DEFAULT_TEST_ROOM_ID, InvitedRoomBuilder, JoinedRoomBuilder, LeftRoomBuilder,
+    SyncResponseBuilder, User, async_test, bulk_room_members, event_factory::EventFactory,
+    test_json,
 };
 use ruma::{
     event_id,
     events::{
-        AnyGlobalAccountDataEvent, AnySyncStateEvent, AnySyncTimelineEvent, StateEventType,
+        AnyGlobalAccountDataEvent, AnyStrippedStateEvent, AnySyncStateEvent, AnySyncTimelineEvent,
+        StateEventType,
         room::{avatar, member::MembershipState, message::RoomMessageEventContent},
     },
-    mxc_uri, owned_room_alias_id, room_id, room_version_id, user_id,
+    mxc_uri, owned_room_alias_id, room_id, room_version_id,
+    serde::Raw,
+    user_id,
 };
 use serde_json::json;
 use strass::assert_let;
+use tokio::time::sleep;
 use wiremock::{
     Mock, ResponseTemplate,
     matchers::{body_json, header, method, path, path_regex},
@@ -781,6 +787,82 @@ async fn test_is_direct() {
     // The room is not direct anymore.
     assert!(room.direct_targets().is_empty());
     assert!(!room.is_direct().await.unwrap());
+}
+
+#[async_test]
+async fn test_joining_a_dm_invite_marks_it_when_sync_beats_the_join() {
+    let (client, server) = logged_in_client_with_server().await;
+    let own_user_id = client.user_id().unwrap().to_owned();
+    let room_id = room_id!("!dm:localhost");
+    let sync_settings =
+        SyncSettings::new().timeout(Duration::from_millis(3000)).token(SyncToken::NoToken);
+
+    // Bob invites us to a direct chat.
+    let own_invite: Raw<AnyStrippedStateEvent> = Raw::new(&json!({
+        "type": "m.room.member",
+        "state_key": own_user_id,
+        "sender": BOB.as_str(),
+        "content": { "membership": "invite", "is_direct": true },
+    }))
+    .unwrap()
+    .cast_unchecked();
+    let mut sync_builder = SyncResponseBuilder::new();
+    sync_builder.add_invited_room(InvitedRoomBuilder::new(room_id).add_state_event(own_invite));
+    mock_sync(&server, sync_builder.build_json_sync_response(), None).await;
+    client.sync_once(sync_settings.clone()).await.unwrap();
+    server.reset().await;
+    assert!(client.get_room(room_id).unwrap().is_direct().await.unwrap());
+
+    // The join response is slow, and a sync that shows the room as joined
+    // lands before it.
+    Mock::given(method("POST"))
+        .and(path_regex(r"^/_matrix/client/r0/rooms/.*/join"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "room_id": room_id }))
+                .set_delay(Duration::from_millis(500)),
+        )
+        .mount(&server)
+        .await;
+    let f = EventFactory::new().room(room_id);
+    sync_builder.add_joined_room(
+        JoinedRoomBuilder::new(room_id)
+            .add_state_event(f.member(&own_user_id).sender(&own_user_id))
+            .add_state_event(f.member(*BOB).sender(*BOB)),
+    );
+    mock_sync(&server, sync_builder.build_json_sync_response(), None).await;
+    Mock::given(method("GET"))
+        .and(path_regex(r"^/_matrix/client/r0/rooms/.*/members$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "chunk": [
+                f.member(&own_user_id).sender(&own_user_id).into_raw_sync_state(),
+                f.member(*BOB).sender(*BOB).into_raw_sync_state(),
+            ],
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex(format!("^/_matrix/client/r0/user/{own_user_id}/account_data/m.direct$")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .mount(&server)
+        .await;
+    // The room must still be added to `m.direct`.
+    Mock::given(method("PUT"))
+        .and(path_regex(format!("^/_matrix/client/r0/user/{own_user_id}/account_data/m.direct$")))
+        .and(body_json(json!({ BOB.as_str(): [room_id] })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .expect(1)
+        .named("set_direct")
+        .mount(&server)
+        .await;
+
+    let (joined, synced) = join(client.join_room_by_id(room_id), async {
+        sleep(Duration::from_millis(100)).await;
+        client.sync_once(sync_settings.clone()).await
+    })
+    .await;
+    synced.unwrap();
+    joined.unwrap();
 }
 
 #[async_test]
