@@ -1820,6 +1820,66 @@ async fn test_abort_with_reason_while_being_sent_then_sent() {
 }
 
 #[async_test]
+async fn test_slow_redaction_of_a_sent_abort_does_not_block_new_sends() {
+    let mock = MatrixMockServer::new().await;
+
+    // Mark the room as joined.
+    let room_id = room_id!("!a:b.c");
+    let client = mock.client_builder().build().await;
+    let room = mock.sync_joined_room(&client, room_id).await;
+
+    let q = room.send_queue();
+    let mut global_watch = client.send_queue().subscribe();
+
+    let (local_echoes, mut watch) = q.subscribe().await.unwrap();
+    assert!(local_echoes.is_empty());
+
+    mock.mock_room_state_encryption().plain().mount().await;
+
+    // The first send takes a moment, so the abort happens while it's being
+    // sent; the redaction it turns into hangs, as on a bad network.
+    mock.mock_room_send()
+        .with_delay(Duration::from_secs(1))
+        .ok(event_id!("$1"))
+        .mock_once()
+        .mount()
+        .await;
+    mock.mock_room_redact()
+        .with_delay(Duration::from_secs(30))
+        .ok(event_id!("$redaction"))
+        .mock_once()
+        .mount()
+        .await;
+
+    let handle = q.send(RoomMessageEventContent::text_plain("oops").into()).await.unwrap();
+    let (txn, _) = assert_update!((global_watch, watch) => local echo { body = "oops" });
+
+    // Let the background task pick the request up.
+    sleep(Duration::from_millis(250)).await;
+    assert!(handle.abort().await.unwrap());
+    assert_update!((global_watch, watch) => cancelled { txn = txn });
+    assert_update!((global_watch, watch) => sent { txn = txn, });
+
+    // Let the redaction request start.
+    sleep(Duration::from_millis(500)).await;
+    assert!(
+        mock.server()
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .any(|req| req.url.path().contains("/redact/")),
+        "the redaction must be on its way"
+    );
+
+    // Queuing the next message doesn't wait for the redaction.
+    timeout(Duration::from_secs(1), q.send(RoomMessageEventContent::text_plain("hi").into()))
+        .await
+        .expect("queuing a message must not wait for the redaction")
+        .unwrap();
+}
+
+#[async_test]
 async fn test_unrecoverable_errors() {
     let mock = MatrixMockServer::new().await;
 
