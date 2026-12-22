@@ -37,7 +37,7 @@ use matrix_sdk_common::{
 };
 use matrix_sdk_test::{BOB, JoinedRoomBuilder, User, async_test, event_factory::EventFactory};
 use ruma::{
-    OwnedRoomId, device_id, event_id,
+    OwnedRoomId, UserId, device_id, event_id,
     events::{
         AnySyncStateEvent, AnyToDeviceEvent, MessageLikeEventType, StateEventType,
         room::{member::MembershipState, message::RoomMessageEventContent},
@@ -53,7 +53,7 @@ use strass::assert_let;
 use tracing::error;
 use wiremock::{
     Mock, ResponseTemplate,
-    matchers::{body_json, method, path_regex},
+    matchers::{body_json, body_string_contains, method, path_regex},
 };
 
 use crate::{recipients_of, record_sent_encrypted_to_device};
@@ -1669,6 +1669,278 @@ async fn test_send_encrypted_to_device_event_unknown_device() {
             }
         )
     );
+}
+
+/// Have `client` learn that `user_id` joined the room of the widget.
+async fn add_member(client: &Client, mock_server: &MatrixMockServer, user_id: &UserId) {
+    let member = EventFactory::new().room(&ROOM_ID).member(user_id);
+    mock_server
+        .sync_room(client, JoinedRoomBuilder::new(&ROOM_ID).add_state_bulk([member.into()]))
+        .await;
+}
+
+/// The other person in a call can be someone we have never exchanged a message
+/// with: we share a room with them, but have not queried their devices yet. The
+/// widget sends the key of its media once and ignores the returned failures, so
+/// the devices have to be queried before giving up on them.
+#[async_test]
+async fn test_send_encrypted_to_device_queries_devices_we_do_not_know_yet() {
+    let (alice, _bob, mock_server, driver_handle) = run_test_driver_e2e(false).await;
+
+    // Carl uploaded his device keys, but nothing made Alice query them.
+    let carl = mock_server
+        .client_builder_for_crypto_end_to_end(user_id!("@carlg:example.org"), device_id!("CARL"))
+        .build()
+        .await;
+    mock_server.mock_sync().ok_and_run(&carl, |_| {}).await;
+    add_member(&alice, &mock_server, user_id!("@carlg:example.org")).await;
+    let carl_user_id = carl.user_id().unwrap();
+    let carl_device_id = carl.device_id().unwrap();
+    assert!(
+        alice.encryption().get_device(carl_user_id, carl_device_id).await.unwrap().is_none(),
+        "Alice must not know Carl's device before the send"
+    );
+
+    negotiate_capabilities(
+        &driver_handle,
+        json!(["org.matrix.msc3819.send.to_device:my.custom.to_device_type",]),
+    )
+    .await;
+
+    let sent_messages = record_sent_encrypted_to_device(&mock_server).await;
+
+    let data = json!({
+        "type": "my.custom.to_device_type",
+        "messages": {
+            carl_user_id.to_string(): {
+                carl_device_id.to_string(): { "param1": "test" },
+            },
+        }
+    });
+    send_request(&driver_handle, "0000000", "send_to_device", data);
+
+    let msg = recv_message(&driver_handle).await;
+    assert_eq!(msg["action"], "send_to_device");
+    assert_eq!(msg["response"], json!({}), "the message must reach Carl's device");
+
+    let sent_messages = sent_messages.lock();
+    assert_eq!(
+        recipients_of(&sent_messages[0]),
+        BTreeMap::from([(
+            carl_user_id.to_owned(),
+            BTreeSet::from([DeviceIdOrAllDevices::DeviceId(carl_device_id.to_owned())]),
+        )])
+    );
+}
+
+/// Only the devices we did not know are sent to a second time.
+#[async_test]
+async fn test_send_encrypted_to_device_sends_once_to_known_devices() {
+    let (alice, bob, mock_server, driver_handle) = run_test_driver_e2e(false).await;
+    let carl = mock_server
+        .client_builder_for_crypto_end_to_end(user_id!("@carlg:example.org"), device_id!("CARL"))
+        .build()
+        .await;
+    mock_server.mock_sync().ok_and_run(&carl, |_| {}).await;
+    add_member(&alice, &mock_server, user_id!("@carlg:example.org")).await;
+
+    negotiate_capabilities(
+        &driver_handle,
+        json!(["org.matrix.msc3819.send.to_device:my.custom.to_device_type",]),
+    )
+    .await;
+
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    Mock::given(method("PUT"))
+        .and(path_regex(r"^/_matrix/client/.*/sendToDevice/m\.room\.encrypted/.*"))
+        .respond_with({
+            let sent = sent.clone();
+            move |req: &wiremock::Request| {
+                let body: JsonValue = req.body_json().unwrap();
+                for (user_id, devices) in body["messages"].as_object().unwrap() {
+                    for device_id in devices.as_object().unwrap().keys() {
+                        sent.lock().push(format!("{user_id} {device_id}"));
+                    }
+                }
+                ResponseTemplate::new(200).set_body_json(json!({}))
+            }
+        })
+        .mount(mock_server.server())
+        .await;
+
+    let data = json!({
+        "type": "my.custom.to_device_type",
+        "messages": {
+            bob.user_id().unwrap().to_string(): {
+                bob.device_id().unwrap().to_string(): { "param1": "test" },
+            },
+            "@carlg:example.org": {
+                "CARL": { "param1": "test" },
+                "NOT_CARLS": { "param1": "test" },
+            },
+        }
+    });
+    send_request(&driver_handle, "0000000", "send_to_device", data);
+
+    let msg = recv_message(&driver_handle).await;
+    assert_eq!(msg["response"], json!({ "failures": { "@carlg:example.org": ["NOT_CARLS"] } }));
+    assert_eq!(*sent.lock(), ["@bob:example.org B0B0B0B0B", "@carlg:example.org CARL"]);
+}
+
+/// If the devices cannot be queried, the widget still gets its answer.
+#[async_test]
+async fn test_send_encrypted_to_device_reports_unknown_devices_if_the_query_fails() {
+    let (client, mock_server, driver_handle) = run_test_driver(false, true).await;
+    add_member(&client, &mock_server, user_id!("@carl:example.org")).await;
+
+    negotiate_capabilities(
+        &driver_handle,
+        json!(["org.matrix.msc3819.send.to_device:my.custom.to_device_type",]),
+    )
+    .await;
+
+    Mock::given(method("POST"))
+        .and(path_regex(r"^/_matrix/client/.*/keys/query"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(1)
+        .mount(mock_server.server())
+        .await;
+
+    let data = json!({
+        "type": "my.custom.to_device_type",
+        "messages": { "@carl:example.org": { "UNKNOWN_DEVICE": { "param1": "test" } } }
+    });
+    send_request(&driver_handle, "0000000", "send_to_device", data);
+
+    let msg = recv_message(&driver_handle).await;
+    assert_eq!(msg["response"], json!({ "failures": { "@carl:example.org": ["UNKNOWN_DEVICE"] } }));
+}
+
+/// A server that does not answer the query does not block the widget.
+#[async_test]
+async fn test_send_encrypted_to_device_gives_up_on_a_slow_query() {
+    let (alice, bob, mock_server, driver_handle) = run_test_driver_e2e(false).await;
+    add_member(&alice, &mock_server, user_id!("@carlg:example.org")).await;
+
+    negotiate_capabilities(
+        &driver_handle,
+        json!(["org.matrix.msc3819.send.to_device:my.custom.to_device_type",]),
+    )
+    .await;
+
+    Mock::given(method("POST"))
+        .and(path_regex(r"^/_matrix/client/.*/keys/query"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(60)))
+        .with_priority(1)
+        .expect(1)
+        .mount(mock_server.server())
+        .await;
+    let sent_messages = record_sent_encrypted_to_device(&mock_server).await;
+
+    let data = json!({
+        "type": "my.custom.to_device_type",
+        "messages": { "@carlg:example.org": { "CARL": { "param1": "test" } } }
+    });
+    send_request(&driver_handle, "0000000", "send_to_device", data);
+    let msg = recv_message(&driver_handle).await;
+    assert_eq!(msg["response"], json!({ "failures": { "@carlg:example.org": ["CARL"] } }));
+    assert!(sent_messages.lock().is_empty());
+
+    // The next request of the widget still works.
+    let data = json!({
+        "type": "my.custom.to_device_type",
+        "messages": {
+            bob.user_id().unwrap().to_string(): {
+                bob.device_id().unwrap().to_string(): { "param1": "test" },
+            },
+        }
+    });
+    send_request(&driver_handle, "0000001", "send_to_device", data);
+    let msg = recv_message(&driver_handle).await;
+    assert_eq!(msg["requestId"], "0000001");
+    assert_eq!(msg["response"], json!({}));
+    assert_eq!(sent_messages.lock().len(), 1);
+}
+
+/// If the second send fails, the widget still learns that the first one worked
+/// for the others.
+#[async_test]
+async fn test_send_encrypted_to_device_reports_only_the_devices_the_second_send_failed_for() {
+    let (alice, bob, mock_server, driver_handle) = run_test_driver_e2e(false).await;
+    let carl = mock_server
+        .client_builder_for_crypto_end_to_end(user_id!("@carlg:example.org"), device_id!("CARL"))
+        .build()
+        .await;
+    mock_server.mock_sync().ok_and_run(&carl, |_| {}).await;
+    add_member(&alice, &mock_server, user_id!("@carlg:example.org")).await;
+
+    negotiate_capabilities(
+        &driver_handle,
+        json!(["org.matrix.msc3819.send.to_device:my.custom.to_device_type",]),
+    )
+    .await;
+
+    // Only the claim for Carl's device fails.
+    Mock::given(method("POST"))
+        .and(path_regex(r"^/_matrix/client/.*/keys/claim"))
+        .and(body_string_contains("@carlg:example.org"))
+        .respond_with(ResponseTemplate::new(403))
+        .with_priority(1)
+        .expect(1)
+        .mount(mock_server.server())
+        .await;
+    let sent_messages = record_sent_encrypted_to_device(&mock_server).await;
+
+    let data = json!({
+        "type": "my.custom.to_device_type",
+        "messages": {
+            bob.user_id().unwrap().to_string(): {
+                bob.device_id().unwrap().to_string(): { "param1": "test" },
+            },
+            "@carlg:example.org": { "CARL": { "param1": "test" } },
+        }
+    });
+    send_request(&driver_handle, "0000000", "send_to_device", data);
+
+    let msg = recv_message(&driver_handle).await;
+    assert_eq!(msg["response"], json!({ "failures": { "@carlg:example.org": ["CARL"] } }));
+    let sent_messages = sent_messages.lock();
+    assert_eq!(sent_messages.len(), 1);
+    assert_eq!(
+        recipients_of(&sent_messages[0]),
+        BTreeMap::from([(
+            bob.user_id().unwrap().to_owned(),
+            BTreeSet::from([DeviceIdOrAllDevices::DeviceId(bob.device_id().unwrap().to_owned())]),
+        )])
+    );
+}
+
+/// A widget cannot make us look up people who are not in its room.
+#[async_test]
+async fn test_send_encrypted_to_device_does_not_query_non_members() {
+    let (_, mock_server, driver_handle) = run_test_driver(false, true).await;
+
+    negotiate_capabilities(
+        &driver_handle,
+        json!(["org.matrix.msc3819.send.to_device:my.custom.to_device_type",]),
+    )
+    .await;
+
+    Mock::given(method("POST"))
+        .and(path_regex(r"^/_matrix/client/.*/keys/query"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "device_keys": {} })))
+        .expect(0)
+        .mount(mock_server.server())
+        .await;
+
+    let data = json!({
+        "type": "my.custom.to_device_type",
+        "messages": { "@carl:example.org": { "UNKNOWN_DEVICE": { "param1": "test" } } }
+    });
+    send_request(&driver_handle, "0000000", "send_to_device", data);
+
+    let msg = recv_message(&driver_handle).await;
+    assert_eq!(msg["response"], json!({ "failures": { "@carl:example.org": ["UNKNOWN_DEVICE"] } }));
 }
 
 #[async_test]

@@ -15,7 +15,10 @@
 //! Matrix driver implementation that exposes Matrix functionality
 //! that is relevant for the widget API.
 
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use async_stream::stream;
 use futures_core::Stream;
@@ -38,7 +41,7 @@ use ruma::{
         AnyMessageLikeEventContent, AnyStateEvent, AnyStateEventContent, AnySyncStateEvent,
         AnySyncTimelineEvent, AnyTimelineEvent, AnyToDeviceEvent, AnyToDeviceEventContent,
         MessageLikeEventType, StateEventType, TimelineEventType, ToDeviceEventType,
-        room::MediaSource,
+        room::{MediaSource, member::MembershipState},
     },
     serde::{Base64, Raw, from_raw_json_value},
     to_device::DeviceIdOrAllDevices,
@@ -62,6 +65,10 @@ use crate::{
     Error, Result, Room, client::is_internal_to_device_type, event_handler::EventHandlerDropGuard,
     room::MessagesOptions, sync::RoomUpdate, widget::machine::SendToDeviceEventResponse,
 };
+
+/// How long to wait for the devices of the recipients of a to-device message
+/// that we do not know yet.
+const DEVICE_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Thin wrapper around a [`Room`] that provides functionality relevant for
 /// widgets.
@@ -472,17 +479,62 @@ impl MatrixDriver {
         }
 
         let mut failures: BTreeMap<OwnedUserId, Vec<OwnedDeviceId>> = BTreeMap::new();
+        let mut unknown_by_content = Vec::new();
 
         for (content, recipients) in content_to_recipients_map {
             let content_failures = client
-                .send_encrypted_to_device(
+                .send_encrypted_to_device_inner(
                     &event_type,
                     recipients,
                     Raw::from_json_string(content.to_owned())?,
                 )
                 .await?;
 
-            for (user_id, device_ids) in content_failures {
+            for (user_id, device_ids) in content_failures.failed {
+                failures.entry(user_id).or_default().extend(device_ids);
+            }
+            if !content_failures.unknown.is_empty() {
+                unknown_by_content.push((content, content_failures.unknown));
+            }
+        }
+
+        // A device can be unknown only because we have not queried its owner's
+        // devices yet, for example when the first thing we do with a new
+        // contact is a call. Widgets do not send again: Element Call ignores
+        // the failures, and the other side would never get our media key. So
+        // query the devices, and send once more to those that were unknown.
+        let queried_users = self
+            .query_devices_of_members(
+                unknown_by_content.iter().flat_map(|(_, unknown)| unknown.keys()).collect(),
+            )
+            .await;
+
+        for (content, unknown) in unknown_by_content {
+            let (retry, not_queried): (BTreeMap<_, _>, BTreeMap<_, _>) =
+                unknown.into_iter().partition(|(user_id, _)| queried_users.contains(user_id));
+
+            let mut still_failing = vec![not_queried];
+            if !retry.is_empty() {
+                let recipients = retry
+                    .iter()
+                    .map(|(user_id, device_ids)| {
+                        (user_id.clone(), device_ids.iter().cloned().map(Into::into).collect())
+                    })
+                    .collect();
+                let content = Raw::from_json_string(content.to_owned())?;
+
+                match client.send_encrypted_to_device(&event_type, recipients, content).await {
+                    Ok(retry_failures) => still_failing.push(retry_failures),
+                    Err(error) => {
+                        // Do not fail the whole request: other recipients have
+                        // been served by now.
+                        warn!("Could not send a to-device message to queried devices: {error}");
+                        still_failing.push(retry);
+                    }
+                }
+            }
+
+            for (user_id, device_ids) in still_failing.into_iter().flatten() {
                 failures.entry(user_id).or_default().extend(device_ids);
             }
         }
@@ -495,6 +547,47 @@ impl MatrixDriver {
             .collect();
 
         Ok(SendToDeviceEventResponse { failures })
+    }
+
+    /// Queries the devices of those of the given users that are joined members
+    /// of the room. Returns the users whose devices were queried.
+    ///
+    /// Only members, so that a widget cannot use us to look up and reach anyone
+    /// else.
+    async fn query_devices_of_members(
+        &self,
+        user_ids: BTreeSet<&OwnedUserId>,
+    ) -> BTreeSet<OwnedUserId> {
+        let mut members = BTreeSet::new();
+        for user_id in user_ids {
+            match self.room.get_member_no_sync(user_id).await {
+                Ok(Some(member)) if *member.membership() == MembershipState::Join => {
+                    members.insert(user_id.clone());
+                }
+                Ok(_) => {}
+                Err(error) => warn!("Could not look up a recipient in the room: {error}"),
+            }
+        }
+
+        if members.is_empty() {
+            return members;
+        }
+
+        // The driver handles one request of the widget at a time, so do not
+        // hold up the others for long.
+        let result = self
+            .room
+            .client()
+            .query_devices_with_timeout(members.iter().map(|id| id.as_ref()), DEVICE_QUERY_TIMEOUT)
+            .await;
+
+        match result {
+            Ok(()) => members,
+            Err(error) => {
+                warn!("Could not query the unknown recipients of a to-device message: {error}");
+                BTreeSet::new()
+            }
+        }
     }
 }
 
