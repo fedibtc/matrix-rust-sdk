@@ -670,6 +670,9 @@ pub(crate) async fn compute_unread_counts<T>(
 }
 
 /// Is the event worth marking a timeline as unread?
+/// The relation of Fedi's group tip markers to the tipped message.
+const FEDI_GROUP_TIP_REL_TYPE: &str = "xyz.fedi.tip";
+
 fn marks_as_unread(event: &Raw<AnySyncTimelineEvent>, user_id: &UserId) -> bool {
     // Parse the sender from the raw event.
     if event.get_field::<OwnedUserId>("sender").ok().flatten().as_deref() == Some(user_id) {
@@ -701,10 +704,20 @@ fn marks_as_unread(event: &Raw<AnySyncTimelineEvent>, user_id: &UserId) -> bool 
         }
     }
 
-    // Filter out edits.
-    if let Some((RelationType::Replacement, _)) = extract_relation(event) {
-        tracing::trace!("not interesting because edited");
-        return false;
+    match extract_relation(event) {
+        // Filter out edits.
+        Some((RelationType::Replacement, _)) => {
+            tracing::trace!("not interesting because edited");
+            return false;
+        }
+        // Filter out Fedi's group tip markers. A device decrypts a marker to
+        // a type that does not count already; one that cannot decrypt it is
+        // left with `m.room.encrypted`, whose relation stays in the clear.
+        Some((rel_type, _)) if rel_type.as_str() == FEDI_GROUP_TIP_REL_TYPE => {
+            tracing::trace!("not interesting because a group tip marker");
+            return false;
+        }
+        _ => {}
     }
 
     // Filter out redacted events.
@@ -876,6 +889,49 @@ mod tests {
             .into_raw_sync();
 
         assert!(marks_as_unread(&ev, user_id).not());
+    }
+
+    #[test]
+    fn test_encrypted_group_tip_does_not_mark_as_unread() {
+        let user_id = user_id!("@alice:example.org");
+        let encrypted = |relates_to: Option<serde_json::Value>| {
+            let mut content = serde_json::json!({
+                "algorithm": "m.megolm.v1.aes-sha2",
+                "ciphertext": "AwgAEpABqOCAaP6NqXquQcEsrGCVInjRTLHmVH8exs",
+                "device_id": "DEVICE",
+                "sender_key": "sender-key",
+                "session_id": "session-id",
+            });
+            if let Some(relates_to) = relates_to {
+                content["m.relates_to"] = relates_to;
+            }
+            ruma::serde::Raw::<ruma::events::AnySyncTimelineEvent>::from_json_string(
+                serde_json::json!({
+                    "type": "m.room.encrypted",
+                    "event_id": "$encrypted",
+                    "sender": "@bob:example.org",
+                    "origin_server_ts": 1,
+                    "content": content,
+                })
+                .to_string(),
+            )
+            .unwrap()
+        };
+
+        // A marker this device cannot decrypt does not count...
+        let tip = encrypted(Some(serde_json::json!({
+            "rel_type": "xyz.fedi.tip",
+            "event_id": "$tipped",
+        })));
+        assert!(marks_as_unread(&tip, user_id).not());
+
+        // ... while other encrypted events still do, related or not.
+        assert!(marks_as_unread(&encrypted(None), user_id));
+        let reference = encrypted(Some(serde_json::json!({
+            "rel_type": "m.reference",
+            "event_id": "$referenced",
+        })));
+        assert!(marks_as_unread(&reference, user_id));
     }
 
     #[test]
