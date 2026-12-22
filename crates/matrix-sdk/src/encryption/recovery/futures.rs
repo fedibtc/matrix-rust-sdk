@@ -87,6 +87,8 @@ impl<'a> IntoFuture for Enable<'a> {
         let Self { recovery, progress, wait_for_backups_upload, passphrase, tracing_span } = self;
 
         let future = async move {
+            let guard = recovery.client.locks().backup_enable_lock.lock().await;
+
             if !recovery.client.encryption().backups().are_enabled().await {
                 if recovery.client.encryption().backups().fetch_exists_on_server().await? {
                     return Err(RecoveryError::BackupExistsOnServer);
@@ -96,6 +98,8 @@ impl<'a> IntoFuture for Enable<'a> {
                     recovery.client.encryption().backups().create().await?;
                 }
             }
+
+            drop(guard);
 
             progress.set(EnableProgress::CreatingRecoveryKey);
 

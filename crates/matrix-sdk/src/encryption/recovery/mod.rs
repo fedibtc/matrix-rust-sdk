@@ -258,6 +258,8 @@ impl Recovery {
     /// ```
     #[instrument(skip_all)]
     pub async fn enable_backup(&self) -> Result<()> {
+        let _guard = self.client.locks().backup_enable_lock.lock().await;
+
         if !self.client.encryption().backups().fetch_exists_on_server().await? {
             self.mark_backup_as_enabled().await?;
 
