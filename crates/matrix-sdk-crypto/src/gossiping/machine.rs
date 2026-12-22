@@ -1914,11 +1914,9 @@ mod tests {
             .store
             .with_transaction(async |tr| {
                 let res = tr
-                    .account()
-                    .await?
                     .decrypt_to_device_event(
-                        &alice_machine.inner.store,
                         &event,
+                        &mut Changes::default(),
                         &DecryptionSettings {
                             sender_device_trust_requirement: TrustRequirement::Untrusted,
                         },
@@ -2003,11 +2001,9 @@ mod tests {
             .store
             .with_transaction(async |tr| {
                 let res = tr
-                    .account()
-                    .await?
                     .decrypt_to_device_event(
-                        &alice_machine.inner.store,
                         &event,
+                        &mut Changes::default(),
                         &DecryptionSettings {
                             sender_device_trust_requirement: TrustRequirement::Untrusted,
                         },
@@ -2209,9 +2205,7 @@ mod tests {
         let no_session_event = RumaToDeviceEvent::new(
             alice_id().to_owned(),
             ToDeviceSecretRequestEventContent::new(
-                RequestAction::Request(SecretRequestAction::new(
-                    SecretName::CrossSigningMasterKey,
-                )),
+                RequestAction::Request(SecretRequestAction::new(SecretName::CrossSigningMasterKey)),
                 third_account.device_id().into(),
                 "cs_request_no_session".into(),
             ),
@@ -2462,11 +2456,9 @@ mod tests {
             .store
             .with_transaction(async |tr| {
                 let res = tr
-                    .account()
-                    .await?
                     .decrypt_to_device_event(
-                        &alice_machine.inner.store,
                         &event,
+                        &mut Changes::default(),
                         &DecryptionSettings {
                             sender_device_trust_requirement: TrustRequirement::Untrusted,
                         },

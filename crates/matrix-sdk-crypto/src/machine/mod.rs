@@ -1063,11 +1063,8 @@ impl OlmMachine {
         decryption_settings: &DecryptionSettings,
     ) -> Result<OlmDecryptionInfo, DecryptToDeviceError> {
         // Decrypt the event
-        let mut decrypted = transaction
-            .account()
-            .await?
-            .decrypt_to_device_event(&self.inner.store, event, decryption_settings)
-            .await?;
+        let mut decrypted =
+            transaction.decrypt_to_device_event(event, changes, decryption_settings).await?;
 
         // Return early if the sending device is a dehydrated device
         self.check_to_device_event_is_not_from_dehydrated_device(&decrypted, &event.sender).await?;
@@ -1774,7 +1771,11 @@ impl OlmMachine {
                     ToDeviceUnableToDecryptReason::DecryptionFailure
                 };
 
+                // Don't unwedge a device that just created a new session with us.
+                // The session isn't in the store yet, so the check for a recent
+                // session in `mark_device_as_wedged` wouldn't find it.
                 if let OlmError::SessionWedged(sender, curve_key) = err
+                    && !transaction.has_new_olm_session(curve_key)
                     && let Err(e) =
                         self.inner.session_manager.mark_device_as_wedged(&sender, curve_key).await
                 {
@@ -1970,7 +1971,9 @@ impl OlmMachine {
         let room_key_updates: Vec<_> =
             changes.inbound_group_sessions.iter().map(RoomKeyInfo::from).collect();
 
-        self.store().save_changes(changes).await?;
+        // The new Olm sessions, the room keys that we received through them, and
+        // the position of the sync have to be stored in a single write.
+        store_transaction.save_changes(changes).await?;
         store_transaction.commit().await?;
 
         Ok((events, room_key_updates))
@@ -1993,6 +1996,9 @@ impl OlmMachine {
     /// (The allow list of types that are processed even if the sender is
     /// unverified is: `m.room_key`, `m.room_key.withheld`,
     /// `m.room_key_request`, `m.secret.request` and `m.key.verification.*`.)
+    ///
+    /// The caller has to store the changes using
+    /// [`StoreTransaction::save_changes`].
     pub(crate) async fn preprocess_sync_changes(
         &self,
         transaction: &mut StoreTransaction,

@@ -34,7 +34,7 @@ use tokio::sync::{Mutex, MutexGuard, OwnedRwLockReadGuard, RwLock};
 use tracing::{Span, field::display, instrument, trace};
 
 use super::{CryptoStoreError, CryptoStoreWrapper};
-use crate::{Account, identities::DeviceData, olm::Session};
+use crate::{Account, identities::DeviceData, olm::Session, types::DeviceKeys};
 
 /// In-memory store for Olm Sessions.
 #[derive(Debug, Default, Clone)]
@@ -54,6 +54,22 @@ impl SessionStore {
     /// This is intended to be used when regenerating olm machines.
     pub async fn clear(&self) {
         self.entries.write().await.clear()
+    }
+
+    /// Replace our own device keys in all the cached sessions.
+    ///
+    /// This doesn't drop the sessions and load them again, because someone may
+    /// have a clone of a session with a state that isn't stored yet. The clones
+    /// share this state only as long as the session stays in the cache.
+    pub(crate) async fn update_our_device_keys(&self, device_keys: &DeviceKeys) {
+        // Don't hold the lock of the map while waiting for a list.
+        let entries: Vec<_> = self.entries.read().await.values().cloned().collect();
+
+        for sessions in entries {
+            for session in sessions.lock().await.iter_mut() {
+                session.our_device_keys = device_keys.clone();
+            }
+        }
     }
 
     /// Add a session to the store.

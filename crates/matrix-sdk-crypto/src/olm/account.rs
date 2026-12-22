@@ -65,10 +65,7 @@ use crate::{
     error::{EventError, OlmResult, SessionCreationError},
     identities::DeviceData,
     olm::SenderData,
-    store::{
-        Store,
-        types::{Changes, DeviceChanges},
-    },
+    store::Store,
     types::{
         CrossSigningKey, DeviceKeys, EventEncryptionAlgorithm, OneTimeKey, SignedKey,
         events::{
@@ -85,6 +82,45 @@ use crate::{
 #[derive(Debug)]
 enum PrekeyBundle {
     Olm3DH { key: SignedKey },
+}
+
+/// An Olm [`Session`] that was created while decrypting a to-device event, and
+/// that isn't in the store yet.
+///
+/// The session must be stored in the same write as the content of that event,
+/// such as a room key, and the position of the sync response. If the process is
+/// killed after the session was stored but before the content was, we receive
+/// the event again but can't decrypt it, as the session has already used up the
+/// key of that message. The content would be lost.
+#[derive(Debug, Clone)]
+pub(crate) struct NewOlmSession {
+    /// The user that sent the event.
+    pub sender: OwnedUserId,
+    pub session: Session,
+}
+
+/// The Olm [`Session`]s that decrypting to-device events created or changed,
+/// and that have to be stored together with the content of these events.
+#[derive(Debug, Default)]
+pub(crate) struct PendingOlmSessions {
+    /// Sessions that aren't in the store yet.
+    pub new: Vec<NewOlmSession>,
+    /// Sessions from the store that decrypted a message which we then rejected.
+    pub changed: Vec<Session>,
+}
+
+impl PendingOlmSessions {
+    /// The new sessions with the device that has the given key.
+    ///
+    /// Always look up sessions by the sender key. An Olm session doesn't check
+    /// it while decrypting, and the key in the cleartext of an event could be
+    /// a different one.
+    fn new_with(&mut self, sender_key: Curve25519PublicKey) -> impl Iterator<Item = &mut Session> {
+        self.new
+            .iter_mut()
+            .map(|new| &mut new.session)
+            .filter(move |session| session.sender_key() == sender_key)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1194,6 +1230,7 @@ impl Account {
     async fn decrypt_olm_helper(
         &mut self,
         store: &Store,
+        pending_sessions: &mut PendingOlmSessions,
         sender: &UserId,
         sender_key: Curve25519PublicKey,
         ciphertext: &OlmMessage,
@@ -1204,6 +1241,7 @@ impl Account {
         match self
             .decrypt_and_parse_olm_message(
                 store,
+                pending_sessions,
                 sender,
                 sender_key,
                 ciphertext,
@@ -1230,12 +1268,14 @@ impl Account {
     async fn decrypt_olm_v2(
         &mut self,
         store: &Store,
+        pending_sessions: &mut PendingOlmSessions,
         sender: &UserId,
         content: &OlmV2Curve25519AesSha2Content,
         decryption_settings: &DecryptionSettings,
     ) -> OlmResult<OlmDecryptionInfo> {
         self.decrypt_olm_helper(
             store,
+            pending_sessions,
             sender,
             content.sender_key,
             &content.ciphertext,
@@ -1248,6 +1288,7 @@ impl Account {
     async fn decrypt_olm_v1(
         &mut self,
         store: &Store,
+        pending_sessions: &mut PendingOlmSessions,
         sender: &UserId,
         content: &OlmV1Curve25519AesSha2Content,
         decryption_settings: &DecryptionSettings,
@@ -1259,6 +1300,7 @@ impl Account {
         } else {
             Box::pin(self.decrypt_olm_helper(
                 store,
+                pending_sessions,
                 sender,
                 content.sender_key,
                 &content.ciphertext,
@@ -1272,6 +1314,7 @@ impl Account {
     pub(crate) async fn decrypt_to_device_event(
         &mut self,
         store: &Store,
+        pending_sessions: &mut PendingOlmSessions,
         event: &EncryptedToDeviceEvent,
         decryption_settings: &DecryptionSettings,
     ) -> OlmResult<OlmDecryptionInfo> {
@@ -1279,11 +1322,13 @@ impl Account {
 
         match &event.content {
             ToDeviceEncryptedEventContent::OlmV1Curve25519AesSha2(c) => {
-                self.decrypt_olm_v1(store, &event.sender, c, decryption_settings).await
+                self.decrypt_olm_v1(store, pending_sessions, &event.sender, c, decryption_settings)
+                    .await
             }
             #[cfg(feature = "experimental-algorithms")]
             ToDeviceEncryptedEventContent::OlmV2Curve25519AesSha2(c) => {
-                self.decrypt_olm_v2(store, &event.sender, c, decryption_settings).await
+                self.decrypt_olm_v2(store, pending_sessions, &event.sender, c, decryption_settings)
+                    .await
             }
             ToDeviceEncryptedEventContent::Unknown(_) => {
                 warn!(
@@ -1316,9 +1361,13 @@ impl Account {
     }
 
     /// Try to decrypt an olm message, creating a new session if necessary.
+    ///
+    /// A new session is added to `pending_sessions`, and not to the store. See
+    /// [`NewOlmSession`] for the reason.
     async fn decrypt_olm_message(
         &mut self,
         store: &Store,
+        pending_sessions: &mut PendingOlmSessions,
         sender: &UserId,
         sender_key: Curve25519PublicKey,
         message: &OlmMessage,
@@ -1347,6 +1396,16 @@ impl Account {
                                 // can log something useful.
                                 errors_by_olm_session.push((session.session_id().to_owned(), e));
                             }
+                        }
+                    }
+                }
+
+                // Then try the sessions that aren't in the store yet.
+                for session in pending_sessions.new_with(sender_key) {
+                    match session.decrypt(message).await {
+                        Ok(p) => return Ok((SessionType::Existing(session.clone()), p)),
+                        Err(e) => {
+                            errors_by_olm_session.push((session.session_id().to_owned(), e));
                         }
                     }
                 }
@@ -1399,6 +1458,24 @@ impl Account {
                     }
                 }
 
+                // Then try a session that an earlier message of the same sync
+                // response created. It isn't in the store yet.
+                if let Some(session) = pending_sessions
+                    .new_with(sender_key)
+                    .find(|session| session.session_id() == prekey_message.session_id())
+                {
+                    if let Ok(p) = session.decrypt(message).await {
+                        return Ok((SessionType::Existing(session.clone()), p));
+                    }
+
+                    warn!(
+                        session_id = session.session_id(),
+                        "Failed to decrypt a pre-key message with the corresponding new session"
+                    );
+
+                    return Err(OlmError::SessionWedged(sender.to_owned(), sender_key));
+                }
+
                 let device_keys = store.get_own_device().await?.as_device_keys().clone();
                 let result =
                     match self.create_inbound_session(sender_key, device_keys, prekey_message) {
@@ -1411,28 +1488,10 @@ impl Account {
                         }
                     };
 
-                // We need to add the new session to the session cache,
-                // otherwise we might try to create the same session again.
-                // TODO: separate the session cache from the storage so we only
-                // add it to the cache but don't store it.
-                let mut changes =
-                    Changes { sessions: vec![result.session.clone()], ..Default::default() };
-
-                // Any new Olm session will bump the Olm wedging index for the
-                // sender's device, if we have their device, which will cause us
-                // to re-send existing Megolm sessions to them the next time we
-                // use the session. If we don't have their device, this means
-                // that we haven't tried to send them any Megolm sessions yet,
-                // so we don't need to worry about it.
-                if let Some(device) = store.get_device_from_curve_key(sender, sender_key).await? {
-                    let mut device_data = device.inner;
-                    device_data.olm_wedging_index.increment();
-
-                    changes.devices =
-                        DeviceChanges { changed: vec![device_data], ..Default::default() };
-                }
-
-                store.save_changes(changes).await?;
+                pending_sessions.new.push(NewOlmSession {
+                    sender: sender.to_owned(),
+                    session: result.session.clone(),
+                });
 
                 Ok((SessionType::New(result.session), result.plaintext))
             }
@@ -1441,17 +1500,18 @@ impl Account {
 
     /// Decrypt an Olm message, creating a new Olm session if necessary, and
     /// parse the result.
-    #[instrument(skip(self, store), fields(session, session_id))]
+    #[instrument(skip(self, store, pending_sessions), fields(session, session_id))]
     async fn decrypt_and_parse_olm_message(
         &mut self,
         store: &Store,
+        pending_sessions: &mut PendingOlmSessions,
         sender: &UserId,
         sender_key: Curve25519PublicKey,
         message: &OlmMessage,
         decryption_settings: &DecryptionSettings,
     ) -> OlmResult<(SessionType, DecryptionResult)> {
         let (session, plaintext) =
-            self.decrypt_olm_message(store, sender, sender_key, message).await?;
+            self.decrypt_olm_message(store, pending_sessions, sender, sender_key, message).await?;
 
         trace!("Successfully decrypted an Olm message");
 
@@ -1467,13 +1527,14 @@ impl Account {
         {
             Ok(result) => Ok((session, result)),
             Err(e) => {
-                // We might have created a new session but decryption might
-                // still have failed, store it for the error case here, this is
-                // fine since we don't expect this to happen often or at all.
-                match session {
-                    SessionType::New(s) | SessionType::Existing(s) => {
-                        store.save_sessions(&[s]).await?;
-                    }
+                // The session decrypted a message, so its new state has to be
+                // stored in the error case too. Don't do it right away, since
+                // the session may have decrypted earlier messages of the same
+                // sync response, whose content isn't stored yet.
+                if let SessionType::Existing(session) = session
+                    && !pending_sessions.new.iter().any(|new| new.session == session)
+                {
+                    pending_sessions.changed.push(session);
                 }
 
                 warn!(
