@@ -407,6 +407,21 @@ impl Backups {
         }
     }
 
+    /// The backup decryption key stored on this device, with the version of the
+    /// backup it belongs to.
+    ///
+    /// The server can have moved on to another backup since, so compare the
+    /// version and the key with the current backup before relying on them.
+    pub async fn stored_decryption_key(
+        &self,
+    ) -> Result<Option<(BackupDecryptionKey, String)>, Error> {
+        let olm_machine = self.client.olm_machine().await;
+        let olm_machine = olm_machine.as_ref().ok_or(Error::NoOlmMachine)?;
+        let keys = olm_machine.backup_machine().get_backup_keys().await?;
+
+        Ok(keys.decryption_key.zip(keys.backup_version))
+    }
+
     /// Does a backup exist on the server?
     ///
     /// This method will request info about the current backup from the
@@ -1239,6 +1254,24 @@ mod test {
 
         // And the backup state is now enabled
         assert_eq!(backups.state(), BackupState::Enabled);
+
+        // And the key is stored
+        let (stored_key, _version) = backups
+            .stored_decryption_key()
+            .await
+            .expect("we should be able to load the key")
+            .expect("the key should be stored");
+        assert_eq!(stored_key.to_base64(), backup_decryption_key.to_base64());
+    }
+
+    #[async_test]
+    async fn test_there_is_no_stored_decryption_key_without_a_backup() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+
+        let stored = client.encryption().backups().stored_decryption_key().await;
+
+        assert_matches!(stored, Ok(None));
     }
 
     #[async_test]
