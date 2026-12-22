@@ -12,7 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::HashMap,
+    future::IntoFuture,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use futures_util::StreamExt;
 use matrix_sdk::{
@@ -569,6 +574,89 @@ async fn test_backups_enabling() {
     assert_eq!(client.encryption().backups().state(), BackupState::Enabled);
 
     server.verify().await
+}
+
+#[async_test]
+async fn test_enabling_backups_and_recovery_at_once_creates_one_backup() {
+    let user_id = user_id!("@example:morpheus.localhost");
+    let (client, server) = test_client(user_id).await;
+
+    // The server remembers the account data and the current backup.
+    let account_data = Arc::new(Mutex::new(HashMap::<String, Value>::new()));
+    let backup = Arc::new(Mutex::new(None::<Value>));
+
+    Mock::given(method("PUT"))
+        .and(path_regex(r"/account_data/"))
+        .respond_with({
+            let account_data = account_data.clone();
+            move |request: &wiremock::Request| {
+                let content = request.body_json().expect("The body should be a JSON body");
+                account_data.lock().unwrap().insert(request.url.path().to_owned(), content);
+                ResponseTemplate::new(200).set_body_json(json!({}))
+            }
+        })
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path_regex(r"/account_data/"))
+        .respond_with(move |request: &wiremock::Request| {
+            match account_data.lock().unwrap().get(request.url.path()) {
+                Some(content) => ResponseTemplate::new(200).set_body_json(content),
+                None => ResponseTemplate::new(404).set_body_json(json!({
+                    "errcode": "M_NOT_FOUND",
+                    "error": "Account data not found"
+                })),
+            }
+        })
+        .mount(&server)
+        .await;
+
+    // The answer takes a while, so without a lock both callers get to ask
+    // before either of them creates a backup.
+    Mock::given(method("GET"))
+        .and(path("_matrix/client/r0/room_keys/version"))
+        .respond_with({
+            let backup = backup.clone();
+            move |_: &wiremock::Request| {
+                match &*backup.lock().unwrap() {
+                    Some(info) => ResponseTemplate::new(200).set_body_json(info),
+                    None => ResponseTemplate::new(404).set_body_json(json!({
+                        "errcode": "M_NOT_FOUND",
+                        "error": "No current backup version"
+                    })),
+                }
+                .set_delay(Duration::from_millis(200))
+            }
+        })
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("_matrix/client/unstable/room_keys/version"))
+        .respond_with(move |request: &wiremock::Request| {
+            let mut info: Value = request.body_json().expect("The body should be a JSON body");
+            info["version"] = json!("1");
+            info["count"] = json!(0);
+            info["etag"] = json!("0");
+            *backup.lock().unwrap() = Some(info);
+            ResponseTemplate::new(200).set_body_json(json!({ "version": "1" }))
+        })
+        .expect(1)
+        .named("room_keys/version POST")
+        .mount(&server)
+        .await;
+
+    let recovery = client.encryption().recovery();
+    let (backup_result, recovery_result) =
+        tokio::join!(recovery.enable_backup(), recovery.enable().into_future());
+
+    // One of them creates the backup, the other one uses it.
+    backup_result.expect("We should be able to enable backups");
+    recovery_result.expect("We should be able to enable recovery");
+    assert_eq!(recovery.state(), RecoveryState::Enabled);
+
+    server.verify().await;
 }
 
 #[async_test]

@@ -242,6 +242,17 @@ pub(crate) struct ClientLocks {
     #[cfg(feature = "e2e-encryption")]
     pub(crate) backup_modify_lock: Mutex<()>,
 
+    /// Lock ensuring that only one method at a time checks whether a backup
+    /// exists and creates one if it doesn't.
+    ///
+    /// Without it, automatically enabling backups and [`Recovery::enable()`]
+    /// can both find no backup and create one each. The secret store can then
+    /// hold the key of the backup that got replaced.
+    ///
+    /// [`Recovery::enable()`]: crate::encryption::recovery::Recovery::enable
+    #[cfg(feature = "e2e-encryption")]
+    pub(crate) backup_enable_lock: Mutex<()>,
+
     /// Lock ensuring that we're going to attempt to upload backups for a single
     /// requester.
     #[cfg(feature = "e2e-encryption")]
