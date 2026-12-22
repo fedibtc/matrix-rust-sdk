@@ -72,12 +72,13 @@ use self::types::{
     UserKeyQueryResult,
 };
 use crate::{
-    CrossSigningStatus, OwnUserIdentityData, RoomKeyImportResult,
+    CrossSigningStatus, DecryptionSettings, OwnUserIdentityData, RoomKeyImportResult,
+    error::OlmResult,
     gossiping::GossippedSecret,
     identities::{Device, DeviceData, UserDevices, UserIdentityData, user::UserIdentity},
     olm::{
-        Account, ExportedRoomKey, ForwarderData, InboundGroupSession, PrivateCrossSigningIdentity,
-        SenderData, Session, StaticAccountData,
+        Account, ExportedRoomKey, ForwarderData, InboundGroupSession, OlmDecryptionInfo,
+        PendingOlmSessions, PrivateCrossSigningIdentity, SenderData, Session, StaticAccountData,
     },
     store::types::{RoomKeyWithheldEntry, SecretsInboxItem},
     types::{
@@ -92,7 +93,7 @@ use crate::{backups::BackupMachine, identities::OwnUserIdentity};
 pub mod caches;
 mod crypto_store_wrapper;
 mod error;
-mod memorystore;
+pub(crate) mod memorystore;
 mod traits;
 pub mod types;
 
@@ -113,7 +114,8 @@ pub use traits::{CryptoStore, DynCryptoStore, IntoCryptoStore};
 
 use self::caches::{SequenceNumber, StoreCache, StoreCacheGuard, UsersForKeyQuery};
 use crate::types::{
-    events::room_key_withheld::RoomKeyWithheldContent, room_history::RoomKeyBundle,
+    events::{room::encrypted::EncryptedToDeviceEvent, room_key_withheld::RoomKeyWithheldContent},
+    room_history::RoomKeyBundle,
 };
 #[cfg(feature = "experimental-x509-identity-verification")]
 use crate::x509::{X509Signer, X509Verifier};
@@ -426,6 +428,9 @@ fn collect_device_updates(
 pub struct StoreTransaction {
     store: Store,
     changes: PendingChanges,
+    /// Olm sessions that were created or changed during this transaction, and
+    /// that aren't stored yet.
+    olm_sessions: PendingOlmSessions,
     // TODO hold onto the cross-process crypto store lock + cache.
     cache: OwnedRwLockWriteGuard<StoreCache>,
 }
@@ -435,7 +440,12 @@ impl StoreTransaction {
     async fn new(store: Store) -> Self {
         let cache = store.inner.cache.clone();
 
-        Self { store, changes: PendingChanges::default(), cache: cache.clone().write_owned().await }
+        Self {
+            store,
+            changes: PendingChanges::default(),
+            olm_sessions: PendingOlmSessions::default(),
+            cache: cache.clone().write_owned().await,
+        }
     }
 
     pub(crate) fn cache(&self) -> &StoreCache {
@@ -462,9 +472,62 @@ impl StoreTransaction {
         Ok(self.changes.account.as_mut().unwrap())
     }
 
+    /// Decrypt a to-device event using the [`Account`] of this transaction.
+    ///
+    /// If this creates a new Olm session, the session isn't stored right away.
+    /// It has to be stored together with the content of the event, using
+    /// [`StoreTransaction::save_changes`]. Otherwise,
+    /// [`StoreTransaction::commit`] stores it.
+    ///
+    /// If the event is decrypted but then rejected, the Olm session that
+    /// decrypted it is added to `changes`.
+    pub(crate) async fn decrypt_to_device_event(
+        &mut self,
+        event: &EncryptedToDeviceEvent,
+        changes: &mut Changes,
+        decryption_settings: &DecryptionSettings,
+    ) -> OlmResult<OlmDecryptionInfo> {
+        // Make sure that the account is loaded.
+        self.account().await?;
+        let account = self.changes.account.as_mut().unwrap();
+
+        let result = account
+            .decrypt_to_device_event(
+                &self.store,
+                &mut self.olm_sessions,
+                event,
+                decryption_settings,
+            )
+            .await;
+
+        // Keep these in the order of the events, so that the last state of a
+        // session is the one that gets stored.
+        changes.sessions.append(&mut self.olm_sessions.changed);
+
+        result
+    }
+
+    /// Whether this transaction created an Olm session with the device that has
+    /// the given key.
+    pub(crate) fn has_new_olm_session(&self, sender_key: Curve25519PublicKey) -> bool {
+        self.olm_sessions.new.iter().any(|new| new.session.sender_key() == sender_key)
+    }
+
+    /// Store the given changes, together with the Olm sessions that were created
+    /// during this transaction, in a single write.
+    pub(crate) async fn save_changes(&mut self, changes: Changes) -> Result<()> {
+        let new_sessions = std::mem::take(&mut self.olm_sessions.new);
+
+        self.store.inner.store.save_changes_with_new_olm_sessions(changes, new_sessions).await
+    }
+
     /// Commits all dirty fields to the store, and maintains the cache so it
     /// reflects the current state of the database.
-    pub async fn commit(self) -> Result<()> {
+    pub async fn commit(mut self) -> Result<()> {
+        if !self.olm_sessions.new.is_empty() {
+            self.save_changes(Changes::default()).await?;
+        }
+
         if self.changes.is_empty() {
             return Ok(());
         }
@@ -668,6 +731,7 @@ impl Store {
     }
 
     /// Save the given Sessions to the store
+    #[cfg(test)]
     pub(crate) async fn save_sessions(&self, sessions: &[Session]) -> Result<()> {
         let changes = Changes { sessions: sessions.to_vec(), ..Default::default() };
 

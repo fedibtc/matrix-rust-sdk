@@ -82,7 +82,16 @@ pub async fn get_prepared_machine_test_helper(
     use_fallback_key: bool,
 ) -> (OlmMachine, OneTimeKeys) {
     let machine = OlmMachine::new(user_id, bob_device_id()).await;
+    let keys = prepare_machine_test_helper(&machine, use_fallback_key).await;
 
+    (machine, keys)
+}
+
+/// Generate keys for the given machine and mark them as uploaded.
+pub async fn prepare_machine_test_helper(
+    machine: &OlmMachine,
+    use_fallback_key: bool,
+) -> OneTimeKeys {
     let request = machine
         .store()
         .with_transaction(async |tr| {
@@ -100,9 +109,7 @@ pub async fn get_prepared_machine_test_helper(
     let response = keys_upload_response();
     machine.receive_keys_upload_response(&response).await.unwrap();
 
-    let keys = if use_fallback_key { request.fallback_keys } else { request.one_time_keys };
-
-    (machine, keys)
+    if use_fallback_key { request.fallback_keys } else { request.one_time_keys }
 }
 
 pub async fn get_machine_after_query_test_helper() -> (OlmMachine, OneTimeKeys) {
@@ -149,7 +156,7 @@ pub async fn get_machine_pair(
 }
 
 /// Store alice's device data in bob's store and vice versa
-async fn store_each_others_device_data(alice: &OlmMachine, bob: &OlmMachine) {
+pub async fn store_each_others_device_data(alice: &OlmMachine, bob: &OlmMachine) {
     let alice_device = DeviceData::from_machine_test_helper(alice).await.unwrap();
     let bob_device = DeviceData::from_machine_test_helper(bob).await.unwrap();
     alice.store().save_device_data(&[bob_device]).await.unwrap();

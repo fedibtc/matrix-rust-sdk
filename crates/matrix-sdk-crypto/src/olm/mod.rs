@@ -24,7 +24,7 @@ mod signing;
 pub(crate) mod utility;
 
 pub use account::{Account, OlmMessageHash, PickledAccount, StaticAccountData};
-pub(crate) use account::{OlmDecryptionInfo, SessionType};
+pub(crate) use account::{NewOlmSession, OlmDecryptionInfo, PendingOlmSessions, SessionType};
 pub use group_sessions::{
     BackedUpRoomKey, EncryptionSettings, ExportedRoomKey, ForwarderData, InboundGroupSession,
     KnownSenderData, OutboundGroupSession, OutboundGroupSessionEncryptionResult,
