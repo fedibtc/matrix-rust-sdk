@@ -305,8 +305,8 @@ impl RehydratedDevice {
 
         self.original.store().save_inbound_group_sessions(room_keys).await?;
 
+        rehydrated_transaction.save_changes(changes).await?;
         rehydrated_transaction.commit().await?;
-        self.rehydrated.store().save_changes(changes).await?;
 
         Ok(updates)
     }

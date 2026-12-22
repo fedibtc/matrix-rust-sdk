@@ -99,6 +99,7 @@ use crate::{
 
 mod decryption_verification_state;
 mod interactive_verification;
+mod interrupted_sync;
 mod megolm_sender_data;
 mod olm_encryption;
 mod room_settings;

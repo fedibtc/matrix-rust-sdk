@@ -1337,7 +1337,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod integration_tests {
+pub(crate) mod integration_tests {
     use std::{
         collections::HashMap,
         sync::{Arc, Mutex, OnceLock},
@@ -1348,6 +1348,7 @@ mod integration_tests {
     use ruma::{
         DeviceId, OwnedDeviceId, RoomId, TransactionId, UserId, events::secret::request::SecretName,
     };
+    use tokio::sync::oneshot;
     use vodozemac::Curve25519PublicKey;
     use zeroize::Zeroizing;
 
@@ -1371,12 +1372,65 @@ mod integration_tests {
 
     /// Holds on to a MemoryStore during a test, and moves it back into STORES
     /// when this is dropped
+    ///
+    /// Can simulate the process being killed, see
+    /// [`PersistentMemoryStore::stop_after_writes`].
     #[derive(Clone, Debug)]
-    struct PersistentMemoryStore(Arc<MemoryStore>);
+    pub(crate) struct PersistentMemoryStore(
+        Arc<MemoryStore>,
+        Arc<Mutex<Option<usize>>>,
+        Arc<Mutex<Option<Pause>>>,
+    );
+
+    type Pause = (PausePoint, oneshot::Receiver<()>);
+
+    /// Where [`PersistentMemoryStore::pause_next_write`] pauses.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub(crate) enum PausePoint {
+        /// Nothing is stored yet.
+        BeforeWrite,
+        /// The changes are stored, but the caller doesn't know yet.
+        AfterWrite,
+    }
 
     impl PersistentMemoryStore {
-        fn new() -> Self {
-            Self(Arc::new(MemoryStore::new()))
+        pub(crate) fn new() -> Self {
+            Self(Arc::new(MemoryStore::new()), Default::default(), Default::default())
+        }
+
+        /// Only let the next `writes` calls to [`CryptoStore::save_changes`]
+        /// and [`CryptoStore::save_pending_changes`] through. Later calls store
+        /// nothing and never return.
+        ///
+        /// Dropping the caller at that point is like killing the process, or
+        /// cancelling the task, right before that write.
+        ///
+        /// `None` lets all calls through.
+        pub(crate) fn stop_after_writes(&self, writes: Option<usize>) {
+            *self.1.lock().unwrap() = writes;
+        }
+
+        /// Pause the next call to [`CryptoStore::save_changes`] until the
+        /// returned sender is used or dropped. Other calls aren't affected.
+        pub(crate) fn pause_next_write(&self, point: PausePoint) -> oneshot::Sender<()> {
+            let (sender, receiver) = oneshot::channel();
+            *self.2.lock().unwrap() = Some((point, receiver));
+            sender
+        }
+
+        async fn wait_for_write(&self) {
+            let stopped = match self.1.lock().unwrap().as_mut() {
+                None => false,
+                Some(0) => true,
+                Some(remaining) => {
+                    *remaining -= 1;
+                    false
+                }
+            };
+
+            if stopped {
+                std::future::pending::<()>().await;
+            }
         }
 
         fn get_static_account(&self) -> Option<StaticAccountData> {
@@ -1412,6 +1466,12 @@ mod integration_tests {
         }
     }
 
+    /// Copy a device in the way that the stores with a database do. The copy
+    /// doesn't share its trust state with the original.
+    fn copy_device(device: DeviceData) -> DeviceData {
+        serde_json::from_value(serde_json::to_value(device).unwrap()).unwrap()
+    }
+
     /// Forwards all methods to the underlying [MemoryStore].
     #[cfg_attr(target_family = "wasm", async_trait(?Send))]
     #[cfg_attr(not(target_family = "wasm"), async_trait)]
@@ -1435,10 +1495,27 @@ mod integration_tests {
         }
 
         async fn save_changes(&self, changes: Changes) -> Result<(), Self::Error> {
-            self.0.save_changes(changes).await
+            self.wait_for_write().await;
+
+            let (point, receiver) = self.2.lock().unwrap().take().unzip();
+            let pause = async {
+                if let Some(receiver) = receiver {
+                    let _ = receiver.await;
+                }
+            };
+
+            if point == Some(PausePoint::BeforeWrite) {
+                pause.await;
+                self.0.save_changes(changes).await
+            } else {
+                let result = self.0.save_changes(changes).await;
+                pause.await;
+                result
+            }
         }
 
         async fn save_pending_changes(&self, changes: PendingChanges) -> Result<(), Self::Error> {
+            self.wait_for_write().await;
             self.0.save_pending_changes(changes).await
         }
 
@@ -1573,14 +1650,15 @@ mod integration_tests {
             user_id: &UserId,
             device_id: &DeviceId,
         ) -> Result<Option<DeviceData>, Self::Error> {
-            self.0.get_device(user_id, device_id).await
+            Ok(self.0.get_device(user_id, device_id).await?.map(copy_device))
         }
 
         async fn get_user_devices(
             &self,
             user_id: &UserId,
         ) -> Result<HashMap<OwnedDeviceId, DeviceData>, Self::Error> {
-            self.0.get_user_devices(user_id).await
+            let devices = self.0.get_user_devices(user_id).await?;
+            Ok(devices.into_iter().map(|(id, device)| (id, copy_device(device))).collect())
         }
 
         async fn get_own_device(&self) -> Result<DeviceData, Self::Error> {

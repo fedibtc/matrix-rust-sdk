@@ -117,7 +117,7 @@ async fn test_receive_megolm_session_with_bad_device_keys() {
     )
     .await;
     bob_account
-        .decrypt_to_device_event(bob_store, &event, &decryption_settings)
+        .decrypt_to_device_event(bob_store, &mut Default::default(), &event, &decryption_settings)
         .await
         .expect("using Alice's correct device keys should succeed");
 
@@ -131,7 +131,14 @@ async fn test_receive_megolm_session_with_bad_device_keys() {
     )
     .await;
     assert_matches!(
-        bob_account.decrypt_to_device_event(bob_store, &event, &decryption_settings).await,
+        bob_account
+            .decrypt_to_device_event(
+                bob_store,
+                &mut Default::default(),
+                &event,
+                &decryption_settings
+            )
+            .await,
         Err(OlmError::EventError(EventError::InvalidSenderDeviceKeys))
     );
 
@@ -151,7 +158,14 @@ async fn test_receive_megolm_session_with_bad_device_keys() {
     )
     .await;
     assert_matches!(
-        bob_account.decrypt_to_device_event(bob_store, &event, &decryption_settings).await,
+        bob_account
+            .decrypt_to_device_event(
+                bob_store,
+                &mut Default::default(),
+                &event,
+                &decryption_settings
+            )
+            .await,
         Err(OlmError::EventError(EventError::InvalidSenderDeviceKeys))
     );
 
@@ -175,7 +189,14 @@ async fn test_receive_megolm_session_with_bad_device_keys() {
     )
     .await;
     assert_matches!(
-        bob_account.decrypt_to_device_event(bob_store, &event, &decryption_settings).await,
+        bob_account
+            .decrypt_to_device_event(
+                bob_store,
+                &mut Default::default(),
+                &event,
+                &decryption_settings
+            )
+            .await,
         Err(OlmError::EventError(EventError::InvalidSenderDeviceKeys))
     );
 }

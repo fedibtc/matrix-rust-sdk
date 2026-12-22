@@ -1,4 +1,9 @@
-use std::{future, ops::Deref, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet, hash_map::Entry},
+    future,
+    ops::Deref,
+    sync::Arc,
+};
 
 use futures_core::Stream;
 use futures_util::StreamExt;
@@ -14,7 +19,7 @@ use super::{
 };
 use crate::{
     CryptoStoreError, OwnUserIdentityData, Session, UserIdentityData,
-    olm::InboundGroupSession,
+    olm::{InboundGroupSession, NewOlmSession},
     store,
     store::{
         Changes, DynCryptoStore, IntoCryptoStore, RoomKeyInfo, RoomKeyWithheldInfo,
@@ -35,6 +40,12 @@ pub(crate) struct CryptoStoreWrapper {
 
     /// A cache for the Olm Sessions.
     sessions: SessionStore,
+
+    /// Held while devices are written to the store, see
+    /// [`CryptoStoreWrapper::save_changes_with_new_olm_sessions`].
+    ///
+    /// Don't wait for another lock of the `OlmMachine` while holding this one.
+    device_write_lock: Mutex<()>,
 
     /// The sender side of a broadcast stream that is notified whenever we get
     /// an update to an inbound group session.
@@ -73,6 +84,7 @@ impl CryptoStoreWrapper {
             device_id: device_id.to_owned(),
             store: store.into_crypto_store(),
             sessions: SessionStore::new(),
+            device_write_lock: Default::default(),
             room_keys_received_sender,
             room_keys_withheld_received_sender,
             secrets_broadcaster,
@@ -90,6 +102,23 @@ impl CryptoStoreWrapper {
     ///
     /// - `changes` - The set of changes that should be stored.
     pub async fn save_changes(&self, changes: Changes) -> store::Result<()> {
+        self.save_changes_with_new_olm_sessions(changes, Vec::new()).await
+    }
+
+    /// Like [`CryptoStoreWrapper::save_changes`], but also stores Olm sessions
+    /// that other devices created with us, in the same write.
+    ///
+    /// This bumps the Olm wedging index of these devices.
+    ///
+    /// # Arguments
+    ///
+    /// - `changes` - The set of changes that should be stored.
+    /// - `new_sessions` - The new Olm sessions.
+    pub(crate) async fn save_changes_with_new_olm_sessions(
+        &self,
+        mut changes: Changes,
+        new_sessions: Vec<NewOlmSession>,
+    ) -> store::Result<()> {
         let room_key_updates: Vec<_> =
             changes.inbound_group_sessions.iter().map(RoomKeyInfo::from).collect();
 
@@ -116,28 +145,101 @@ impl CryptoStoreWrapper {
             .and_then(|i| i.own())
             .is_some_and(|own| own.is_verified());
 
+        // We bump the index on a copy of the device and then store all of the
+        // copy. If the device was deleted, or its trust state changed, between
+        // the two, we would undo that. So don't let anyone else write a device
+        // in the meantime.
+        let device_guard = if new_sessions.is_empty() && changes.devices.is_empty() {
+            None
+        } else {
+            Some(self.device_write_lock.lock().await)
+        };
+
+        // Any new Olm session will bump the Olm wedging index for the sender's
+        // device, if we have their device, which will cause us to re-send
+        // existing Megolm sessions to them the next time we use the session. If
+        // we don't have their device, this means that we haven't tried to send
+        // them any Megolm sessions yet, so we don't need to worry about it.
+        let senders: HashSet<_> =
+            new_sessions.iter().map(|new| (&new.sender, new.session.sender_key())).collect();
+
+        for (user_id, sender_key) in senders {
+            let devices = self.store.get_user_devices(user_id).await?;
+
+            if let Some(mut device) =
+                devices.into_values().find(|d| d.curve25519_key() == Some(sender_key))
+            {
+                device.olm_wedging_index.increment();
+                changes.devices.changed.push(device);
+            }
+        }
+
+        // Nobody may use the new sessions before they are stored: if the write
+        // fails, we'll receive the messages that created them again, and have to
+        // create them again. But once the bumped index is stored, nobody may use
+        // the older sessions anymore, or we would re-send the Megolm sessions
+        // using an Olm session that is possibly wedged. So let everyone who needs
+        // a session with these devices wait for the write.
+        //
+        // Only one task at a time locks more than one of the lists, since we hold
+        // the `device_write_lock`.
+        let mut locked_sessions = HashMap::new();
+
+        for NewOlmSession { mut session, .. } in new_sessions {
+            // Our device keys may have changed since the session was created.
+            session.our_device_keys = self.store.get_own_device().await?.as_device_keys().clone();
+
+            // Replace the copies from earlier messages of the same session.
+            changes.sessions.retain(|other| *other != session);
+            changes.sessions.push(session.clone());
+
+            let (_, new_sessions) = match locked_sessions.entry(session.sender_key()) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let sessions = self
+                        .get_sessions(&session.sender_key().to_base64())
+                        .await?
+                        .unwrap_or_default();
+
+                    entry.insert((sessions.lock_owned().await, Vec::new()))
+                }
+            };
+            new_sessions.push(session);
+        }
+
         let secrets = changes.secrets.to_owned();
         let devices = changes.devices.to_owned();
         let identities = changes.identities.to_owned();
         let room_key_bundle_updates: Vec<_> =
             changes.received_room_key_bundles.iter().map(RoomKeyBundleInfo::from).collect();
 
-        if devices
-            .changed
-            .iter()
-            .any(|d| d.user_id() == self.user_id && d.device_id() == self.device_id)
-        {
-            // If our own device key changes, we need to clear the session cache
-            // because the sessions contain a copy of our device key.
-            self.sessions.clear().await;
-        } else {
-            // Otherwise add the sessions to the cache.
-            for session in &changes.sessions {
-                self.sessions.add(session.clone()).await;
+        let mut other_sessions = changes.sessions.to_owned();
+        other_sessions.retain(|session| !locked_sessions.contains_key(&session.sender_key()));
+
+        self.store.save_changes(changes).await?;
+
+        for (mut sessions, new_sessions) in locked_sessions.into_values() {
+            for session in new_sessions {
+                if !sessions.contains(&session) {
+                    sessions.push(session);
+                }
             }
         }
 
-        self.store.save_changes(changes).await?;
+        for session in other_sessions {
+            self.sessions.add(session).await;
+        }
+
+        // The cached sessions contain a copy of our device keys.
+        if let Some(own_device) = devices
+            .changed
+            .iter()
+            .rfind(|d| d.user_id() == self.user_id && d.device_id() == self.device_id)
+        {
+            self.sessions.update_our_device_keys(own_device.as_device_keys()).await;
+        }
+
+        drop(device_guard);
 
         // If we updated our own public identity, log it for debugging purposes
         if tracing::level_enabled!(tracing::Level::DEBUG) {
@@ -421,28 +523,31 @@ mod test {
     use crate::machine::test_helpers::get_machine_pair_with_setup_sessions_test_helper;
 
     #[async_test]
-    async fn test_cache_cleared_after_device_update() {
+    async fn test_cached_sessions_updated_after_device_update() {
         let user_id = user_id!("@alice:example.com");
         let (first, second) =
             get_machine_pair_with_setup_sessions_test_helper(user_id, user_id, false).await;
 
         let sender_key = second.identity_keys().curve25519.to_base64();
 
-        first
+        let sessions = first
             .store()
-            .inner
-            .store
-            .sessions
-            .get(&sender_key)
+            .get_sessions(&sender_key)
             .await
+            .unwrap()
             .expect("We should have a session in the cache.");
+        let session = sessions.lock().await[0].clone();
 
-        let device_data = first
+        let mut device_data = first
             .get_device(user_id, first.device_id(), None)
             .await
             .unwrap()
             .expect("We should have access to our own device.")
             .inner;
+        let mut device_keys = device_data.as_device_keys().clone();
+        device_keys.unsigned.device_display_name = Some("New name".to_owned());
+        device_data.device_keys = Arc::new(device_keys.clone());
+        assert_ne!(session.our_device_keys, device_keys);
 
         // When we save a new version of our device keys
         first
@@ -454,10 +559,11 @@ mod test {
             .await
             .unwrap();
 
-        // Then the session is no longer in the cache
-        assert!(
-            first.store().inner.store.sessions.get(&sender_key).await.is_none(),
-            "The session should no longer be in the cache after our own device keys changed"
-        );
+        // Then the cached session uses them
+        let cached = sessions.lock().await[0].clone();
+        assert_eq!(cached.our_device_keys, device_keys);
+
+        // And it still shares its state with the clones that we made earlier
+        assert!(Arc::ptr_eq(&cached.inner, &session.inner));
     }
 }
