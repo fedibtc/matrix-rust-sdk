@@ -602,10 +602,20 @@ impl Client {
         let request = assign!(get_keys::v3::Request::new(), { device_keys });
 
         let response = self.send(request).await?;
-        self.mark_request_as_sent(request_id, &response).await?;
-        self.encryption().update_state_after_keys_query(&response).await;
+        self.receive_keys_query_response(request_id, &response).await?;
 
         Ok(response)
+    }
+
+    async fn receive_keys_query_response(
+        &self,
+        request_id: &TransactionId,
+        response: &get_keys::v3::Response,
+    ) -> Result<()> {
+        self.mark_request_as_sent(request_id, response).await?;
+        self.encryption().update_state_after_keys_query(response).await;
+
+        Ok(())
     }
 
     /// Construct a [`EncryptedFile`][ruma::events::room::EncryptedFile] by
@@ -910,6 +920,16 @@ impl Client {
     }
 }
 
+/// The devices an encrypted to-device message did not reach.
+#[cfg(feature = "experimental-send-custom-to-device")]
+#[derive(Debug, Default)]
+pub(crate) struct EncryptedToDeviceFailures {
+    /// Devices that were named explicitly, but that we do not know.
+    pub(crate) unknown: BTreeMap<OwnedUserId, Vec<OwnedDeviceId>>,
+    /// Devices that encrypting for or sending to failed.
+    pub(crate) failed: BTreeMap<OwnedUserId, Vec<OwnedDeviceId>>,
+}
+
 #[cfg(feature = "experimental-send-custom-to-device")]
 impl Client {
     /// Olm-encrypt a raw to-device message and send it to a set of recipient
@@ -945,7 +965,25 @@ impl Client {
         recipients: BTreeMap<OwnedUserId, Vec<DeviceIdOrAllDevices>>,
         content: Raw<AnyToDeviceEventContent>,
     ) -> Result<BTreeMap<OwnedUserId, Vec<OwnedDeviceId>>> {
-        let mut failures: BTreeMap<OwnedUserId, Vec<OwnedDeviceId>> = BTreeMap::new();
+        let EncryptedToDeviceFailures { unknown: mut failures, failed } =
+            self.send_encrypted_to_device_inner(event_type, recipients, content).await?;
+
+        for (user_id, device_ids) in failed {
+            failures.entry(user_id).or_default().extend(device_ids);
+        }
+
+        Ok(failures)
+    }
+
+    /// Like [`Client::send_encrypted_to_device`], but tells the devices we do
+    /// not know apart from those that encrypting for or sending to failed.
+    pub(crate) async fn send_encrypted_to_device_inner(
+        &self,
+        event_type: &ToDeviceEventType,
+        recipients: BTreeMap<OwnedUserId, Vec<DeviceIdOrAllDevices>>,
+        content: Raw<AnyToDeviceEventContent>,
+    ) -> Result<EncryptedToDeviceFailures> {
+        let mut failures = EncryptedToDeviceFailures::default();
         let mut recipient_devices = Vec::<_>::new();
 
         // Find out the actual user devices from their name/wildcard
@@ -954,7 +992,7 @@ impl Client {
                 self.resolve_recipient_devices(&user_id, recipient_device_ids).await?;
             recipient_devices.extend(devices);
             if !unknown_devices.is_empty() {
-                failures.insert(user_id, unknown_devices);
+                failures.unknown.insert(user_id, unknown_devices);
             }
         }
 
@@ -970,11 +1008,37 @@ impl Client {
                 .await?;
 
             for (user_id, device_id) in encrypt_and_send_failures {
-                failures.entry(user_id).or_default().push(device_id)
+                failures.failed.entry(user_id).or_default().push(device_id)
             }
         }
 
         Ok(failures)
+    }
+
+    /// Query the devices of the given users once, waiting for the server at
+    /// most for the given time.
+    pub(crate) async fn query_devices_with_timeout(
+        &self,
+        user_ids: impl Iterator<Item = &UserId>,
+        duration: Duration,
+    ) -> Result<()> {
+        // Handling the response takes the same lock, so do not hold it during
+        // the request.
+        let (request_id, request) = {
+            let olm = self.olm_machine().await;
+            olm.as_ref().ok_or(Error::NoOlmMachine)?.query_keys_for_users(user_ids)
+        };
+        let request = assign!(get_keys::v3::Request::new(), { device_keys: request.device_keys });
+
+        // The timeout of a `RequestConfig` does nothing on wasm. Only the
+        // request may be cancelled, not the handling of its response.
+        let config = RequestConfig::new().disable_retry();
+        let response =
+            timeout(self.send(request).with_request_config(config).into_future(), duration)
+                .await
+                .map_err(|_| Error::Timeout)??;
+
+        self.receive_keys_query_response(&request_id, &response).await
     }
 
     /// Resolve the devices ([`Device`]) of a single user from a list of
