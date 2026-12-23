@@ -511,6 +511,33 @@ impl SecretStore {
 
         Ok(())
     }
+
+    /// Upload the private cross-signing keys to the server, unless they are
+    /// already there. Returns whether anything was uploaded.
+    ///
+    /// Unlike [`SecretStore::export_secrets()`] this leaves the backup recovery
+    /// key alone. It replaces other cross-signing keys that are stored on the
+    /// server, so the caller has to make sure that the keys of this device are
+    /// the current ones of the user.
+    pub async fn export_cross_signing_keys(&self) -> Result<bool> {
+        let olm_machine = self.client.olm_machine().await;
+        let olm_machine = olm_machine.as_ref().ok_or(crate::Error::NoOlmMachine)?;
+
+        let Some(own) = olm_machine.export_cross_signing_keys().await? else {
+            return Ok(false);
+        };
+        let stored = self.get_cross_signing_keys().await?;
+        if own.master_key == stored.master_key
+            && own.user_signing_key == stored.user_signing_key
+            && own.self_signing_key == stored.self_signing_key
+        {
+            return Ok(false);
+        }
+
+        self.put_cross_signing_keys(own).await?;
+
+        Ok(true)
+    }
 }
 
 impl fmt::Debug for SecretStore {
