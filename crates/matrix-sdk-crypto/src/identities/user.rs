@@ -1153,6 +1153,23 @@ impl OwnUserIdentityData {
         }
     }
 
+    /// Carry over that the `stored` copy of our identity is verified.
+    ///
+    /// This is for a copy that is about to replace the `stored` one, and that
+    /// may have been read before we verified our identity. Nothing takes back
+    /// the verification of a master key, so if both have the same one, this
+    /// copy is verified as well. Otherwise, the master key changed after we
+    /// verified the identity, which is a verification violation.
+    pub(crate) fn keep_verification_of(&self, stored: &Self) {
+        if stored.is_verified() && !self.is_verified() {
+            *self.verified.write() = if self.master_key == stored.master_key {
+                OwnUserIdentityVerifiedState::Verified
+            } else {
+                OwnUserIdentityVerifiedState::VerificationViolation
+            };
+        }
+    }
+
     /// Check if our identity is verified.
     pub fn is_verified(&self) -> bool {
         *self.verified.read() == OwnUserIdentityVerifiedState::Verified
@@ -1549,7 +1566,10 @@ pub(crate) mod tests {
             },
         },
         olm::{Account, PrivateCrossSigningIdentity},
-        store::{CryptoStoreWrapper, MemoryStore},
+        store::{
+            CryptoStoreWrapper, MemoryStore,
+            types::{Changes, IdentityChanges},
+        },
         types::{CrossSigningKey, MasterPubkey, SelfSigningPubkey, Signatures, UserSigningPubkey},
         verification::VerificationMachine,
     };
@@ -2075,6 +2095,60 @@ pub(crate) mod tests {
         assert!(!own_identity.is_verified());
         assert!(!own_identity.was_previously_verified());
         assert!(!own_identity.has_verification_violation());
+    }
+
+    /// Test that a `/keys/query` response whose handling started before we
+    /// verified our identity, and is stored after it, doesn't undo the
+    /// verification.
+    #[async_test]
+    async fn test_outdated_copy_of_own_identity_does_not_undo_verification() {
+        use test_json::keys_query_sets::VerificationViolationTestData as DataSet;
+
+        // A copy of our identity that doesn't know about the verification.
+        let outdated_copy = async |response| {
+            let other = OlmMachine::new(DataSet::own_id(), device_id!("OTHER")).await;
+            other.mark_request_as_sent(&TransactionId::new(), &response).await.unwrap();
+            let copy = other.store().get_user_identity(DataSet::own_id()).await.unwrap().unwrap();
+            assert!(!copy.own().unwrap().is_verified());
+            copy
+        };
+
+        let machine = OlmMachine::new(DataSet::own_id(), device_id!("LOCAL")).await;
+        machine
+            .mark_request_as_sent(&TransactionId::new(), &DataSet::own_keys_query_response_1())
+            .await
+            .unwrap();
+        let own_identity =
+            machine.get_identity(DataSet::own_id(), None).await.unwrap().unwrap().own().unwrap();
+        own_identity.verify().await.unwrap();
+
+        let store_and_get = async |identities: IdentityChanges| {
+            machine
+                .store()
+                .save_changes(Changes { identities, ..Default::default() })
+                .await
+                .unwrap();
+            machine.get_identity(DataSet::own_id(), None).await.unwrap().unwrap()
+        };
+
+        // The response was handled as the first one with our identity.
+        let copy = outdated_copy(DataSet::own_keys_query_response_1()).await;
+        let identity =
+            store_and_get(IdentityChanges { new: vec![copy], ..Default::default() }).await;
+        assert!(identity.is_verified());
+
+        // The response was handled as an update of our identity.
+        let copy = outdated_copy(DataSet::own_keys_query_response_1()).await;
+        let identity =
+            store_and_get(IdentityChanges { changed: vec![copy], ..Default::default() }).await;
+        assert!(identity.is_verified());
+
+        // We didn't verify the other master key.
+        let copy = outdated_copy(DataSet::own_keys_query_response_2()).await;
+        let identity =
+            store_and_get(IdentityChanges { new: vec![copy], ..Default::default() }).await;
+        assert!(!identity.is_verified());
+        assert!(identity.has_verification_violation());
     }
 
     fn own_user_identity_data() -> Value {
