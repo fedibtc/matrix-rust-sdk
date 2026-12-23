@@ -17,7 +17,6 @@
 use std::{pin::Pin, sync::Arc, time::Duration};
 
 use eyeball::{ObservableWriteGuard, SharedObservable};
-use eyeball_im::VectorDiff;
 use futures_util::{
     FutureExt as _,
     future::{Either, Shared, ready},
@@ -271,20 +270,14 @@ where
                     return Ok(Some(BackPaginationOutcome { reached_start: true, events: vec![] }));
                 }
 
-                LoadMoreEventsBackwardsOutcome::Events {
-                    events,
-                    timeline_event_diffs,
-                    reached_start,
-                } => {
-                    return Ok(Some(
-                        self.cache
-                            .conclude_backwards_pagination_from_disk(
-                                events,
-                                timeline_event_diffs,
-                                reached_start,
-                            )
-                            .await,
-                    ));
+                LoadMoreEventsBackwardsOutcome::Events { events, reached_start } => {
+                    return Ok(Some(BackPaginationOutcome {
+                        reached_start,
+                        // This is a backwards pagination.
+                        // `BackPaginationOutcome` expects events to be in
+                        // “reverse order”.
+                        events: events.into_iter().rev().collect(),
+                    }));
                 }
             }
         }
@@ -373,7 +366,8 @@ pub(in super::super) enum SharedPaginationStatus {
 pub(in super::super) trait PaginatedCache {
     fn status(&self) -> &SharedObservable<SharedPaginationStatus>;
 
-    /// Load the previous chunk from the store, if any.
+    /// Load the previous chunk from the store, if any, and send the
+    /// corresponding update to the observers.
     ///
     /// Resetting the status and unloading events happen under the lock on the
     /// state. So `is_current`, which tells whether the status is still about
@@ -397,13 +391,6 @@ pub(in super::super) trait PaginatedCache {
         batch_size: u16,
         prev_token: &Option<String>,
     ) -> impl Future<Output = Result<Option<(Vec<Event>, Option<String>)>>> + SendOutsideWasm;
-
-    fn conclude_backwards_pagination_from_disk(
-        &self,
-        events: Vec<Event>,
-        timeline_event_diffs: Vec<VectorDiff<Event>>,
-        reached_start: bool,
-    ) -> impl Future<Output = BackPaginationOutcome> + SendOutsideWasm;
 
     /// Insert the events of a network response, and send the corresponding
     /// update to the observers.
@@ -528,7 +515,7 @@ pub(in super::super) enum LoadMoreEventsBackwardsOutcome {
     Outdated,
 
     /// Events have been inserted.
-    Events { events: Vec<Event>, timeline_event_diffs: Vec<VectorDiff<Event>>, reached_start: bool },
+    Events { events: Vec<Event>, reached_start: bool },
 }
 
 #[cfg(all(test, not(target_family = "wasm")))]
@@ -539,7 +526,6 @@ mod tests {
     };
 
     use eyeball::SharedObservable;
-    use eyeball_im::VectorDiff;
     use matrix_sdk_base::event_cache::Event;
     use matrix_sdk_common::{SendOutsideWasm, SyncOutsideWasm};
     use matrix_sdk_test::async_test;
@@ -586,15 +572,6 @@ mod tests {
             _batch_size: u16,
             _prev_token: &Option<String>,
         ) -> Result<Option<(Vec<Event>, Option<String>)>> {
-            unreachable!()
-        }
-
-        async fn conclude_backwards_pagination_from_disk(
-            &self,
-            _events: Vec<Event>,
-            _timeline_event_diffs: Vec<VectorDiff<Event>>,
-            _reached_start: bool,
-        ) -> BackPaginationOutcome {
             unreachable!()
         }
 

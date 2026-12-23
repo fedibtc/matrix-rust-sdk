@@ -480,8 +480,6 @@ impl RoomEventCacheInner {
         let (stored_prev_batch_token, timeline_event_diffs) =
             state.handle_sync(timeline, &read_receipts).await?;
 
-        drop(state);
-
         // Now that all events have been added, we can trigger the
         // `pagination_token_notifier`.
         if stored_prev_batch_token {
@@ -490,6 +488,9 @@ impl RoomEventCacheInner {
 
         // The order matters here: first send the timeline event diffs, then
         // only the related events (read receipts, etc.).
+        //
+        // The lock on the state is still held, so that observers receive the
+        // updates in the order in which the events have changed.
         if !timeline_event_diffs.is_empty() {
             self.update_sender.send(
                 RoomEventCacheUpdate::UpdateTimelineEvents(TimelineVectorDiffs {
@@ -808,7 +809,7 @@ mod timed_tests {
 
     use assert_matches::assert_matches;
     use eyeball::SharedObservable;
-    use eyeball_im::VectorDiff;
+    use eyeball_im::{Vector, VectorDiff};
     use futures_util::FutureExt;
     use matrix_sdk_base::{
         RoomState,
@@ -1761,21 +1762,6 @@ mod timed_tests {
                 unreachable!()
             }
 
-            async fn conclude_backwards_pagination_from_disk(
-                &self,
-                events: Vec<Event>,
-                timeline_event_diffs: Vec<VectorDiff<Event>>,
-                reached_start: bool,
-            ) -> BackPaginationOutcome {
-                self.cache
-                    .conclude_backwards_pagination_from_disk(
-                        events,
-                        timeline_event_diffs,
-                        reached_start,
-                    )
-                    .await
-            }
-
             async fn conclude_backwards_pagination_from_network(
                 &self,
                 _events: Vec<Event>,
@@ -1815,6 +1801,41 @@ mod timed_tests {
                 PaginationStatus::Idle { hit_timeline_start: true }
             );
         }
+    }
+
+    #[async_test]
+    async fn test_loading_a_chunk_from_disk_sends_the_update_before_a_later_shrink() {
+        let (_client, room_event_cache, _drop_handles) = room_event_cache_with_two_chunks().await;
+        let (events, mut subscriber) = room_event_cache.subscribe().await.unwrap();
+        let mut observed = events.into_iter().collect::<Vector<_>>();
+
+        // A chunk is loaded from the store, and the room is shrunk before the
+        // pagination that has loaded the chunk goes on.
+        assert_matches!(
+            room_event_cache.pagination().load_more_events_backwards().await.unwrap(),
+            LoadMoreEventsBackwardsOutcome::Events { reached_start: true, .. }
+        );
+        let update = subscriber.recv().now_or_never().expect("the update has been sent").unwrap();
+        assert_matches!(update, RoomEventCacheUpdate::UpdateTimelineEvents(update) => {
+            for diff in update.diffs {
+                diff.apply(&mut observed);
+            }
+        });
+        assert_eq!(observed.len(), 2);
+
+        room_event_cache.inner.state.reload_no_preprocessing().await.unwrap();
+        while let Some(update) = subscriber.recv().now_or_never() {
+            assert_matches!(update, Ok(RoomEventCacheUpdate::UpdateTimelineEvents(update)) => {
+                for diff in update.diffs {
+                    diff.apply(&mut observed);
+                }
+            });
+        }
+
+        // The observer sees the same events as the cache has in memory.
+        assert_eq!(observed.len(), 1);
+        assert_eq!(observed[0].event_id(), Some(event_id!("$2")));
+        assert_eq!(room_event_cache.events().await.unwrap().len(), 1);
     }
 
     #[async_test]
