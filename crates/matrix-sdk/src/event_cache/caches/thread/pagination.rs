@@ -15,11 +15,11 @@
 use std::{fmt, sync::Arc};
 
 use eyeball::SharedObservable;
-use eyeball_im::VectorDiff;
 use matrix_sdk_base::{
     event_cache::{Event, Gap},
     linked_chunk::{ChunkContent, LinkedChunkId, Update},
 };
+use matrix_sdk_common::{SendOutsideWasm, SyncOutsideWasm};
 use ruma::api::Direction;
 use tracing::{error, trace};
 
@@ -99,8 +99,15 @@ impl PaginatedCache for ThreadEventCacheWrapper {
         &self.dummy_pagination_status
     }
 
-    async fn load_more_events_backwards(&self) -> Result<LoadMoreEventsBackwardsOutcome> {
+    async fn load_more_events_backwards(
+        &self,
+        is_current: impl Fn() -> bool + SendOutsideWasm + SyncOutsideWasm,
+    ) -> Result<LoadMoreEventsBackwardsOutcome> {
         let mut state = self.cache.state.write().await?;
+
+        if !is_current() {
+            return Ok(LoadMoreEventsBackwardsOutcome::Outdated);
+        }
 
         // If any in-memory chunk is a gap, don't load more events, and let the
         // caller resolve the gap.
@@ -210,11 +217,20 @@ impl PaginatedCache for ThreadEventCacheWrapper {
             ChunkContent::Items(events) => {
                 trace!(?reached_start, "reloaded chunk from disk ({} items)", events.len());
 
-                LoadMoreEventsBackwardsOutcome::Events {
-                    events,
-                    timeline_event_diffs,
-                    reached_start,
+                // Send the update while still holding the lock on the state, so
+                // that observers receive the updates in the order in which the
+                // events have changed.
+                if !timeline_event_diffs.is_empty() {
+                    state.update_sender.send(
+                        ThreadEventCacheUpdate::UpdateTimelineEvents(TimelineVectorDiffs {
+                            diffs: timeline_event_diffs,
+                            origin: EventsOrigin::Cache,
+                        }),
+                        Some(RoomEventCacheGenericUpdate { room_id: state.room_id.clone() }),
+                    );
                 }
+
+                LoadMoreEventsBackwardsOutcome::Events { events, reached_start }
             }
         })
     }
@@ -255,35 +271,12 @@ impl PaginatedCache for ThreadEventCacheWrapper {
         Ok(Some((response.chunk, response.next_batch_token)))
     }
 
-    async fn conclude_backwards_pagination_from_disk(
-        &self,
-        events: Vec<Event>,
-        timeline_event_diffs: Vec<VectorDiff<Event>>,
-        reached_start: bool,
-    ) -> BackPaginationOutcome {
-        if !timeline_event_diffs.is_empty() {
-            self.cache.update_sender.send(
-                ThreadEventCacheUpdate::UpdateTimelineEvents(TimelineVectorDiffs {
-                    diffs: timeline_event_diffs,
-                    origin: EventsOrigin::Cache,
-                }),
-                Some(RoomEventCacheGenericUpdate { room_id: self.cache.room_id.clone() }),
-            );
-        }
-
-        BackPaginationOutcome {
-            reached_start,
-            // This is a backwards pagination. `BackPaginationOutcome` expects
-            // events to be in “reverse order”.
-            events: events.into_iter().rev().collect(),
-        }
-    }
-
     async fn conclude_backwards_pagination_from_network(
         &self,
         mut events: Vec<Event>,
         prev_token: Option<String>,
         mut new_token: Option<String>,
+        is_current: impl Fn() -> bool + SendOutsideWasm + SyncOutsideWasm,
     ) -> Result<Option<BackPaginationOutcome>> {
         let Some(room) = self.cache.weak_room.get() else {
             // The client is shutting down.
@@ -309,6 +302,10 @@ impl PaginatedCache for ThreadEventCacheWrapper {
         }
 
         let mut state = self.cache.state.write().await?;
+
+        if !is_current() {
+            return Ok(None);
+        }
 
         // Check that the previous token still exists; otherwise it's a sign
         // that the thread's timeline has been cleared.
