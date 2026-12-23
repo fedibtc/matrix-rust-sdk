@@ -31,6 +31,7 @@ use matrix_sdk_base::{
     event_cache::{Event, Gap},
     linked_chunk::{ChunkContent, LinkedChunkId, Update},
 };
+use matrix_sdk_common::{SendOutsideWasm, SyncOutsideWasm};
 use pin_project_lite::pin_project;
 use ruma::api::Direction;
 use tracing::{error, trace};
@@ -152,7 +153,7 @@ impl RoomPagination {
     pub(super) async fn load_more_events_backwards(
         &self,
     ) -> Result<LoadMoreEventsBackwardsOutcome> {
-        self.0.cache.load_more_events_backwards().await
+        self.0.cache.load_more_events_backwards(|| true).await
     }
 }
 
@@ -161,8 +162,15 @@ impl PaginatedCache for Arc<RoomEventCacheInner> {
         &self.shared_pagination_status
     }
 
-    async fn load_more_events_backwards(&self) -> Result<LoadMoreEventsBackwardsOutcome> {
+    async fn load_more_events_backwards(
+        &self,
+        is_current: impl Fn() -> bool + SendOutsideWasm + SyncOutsideWasm,
+    ) -> Result<LoadMoreEventsBackwardsOutcome> {
         let mut state = self.state.write().await?;
+
+        if !is_current() {
+            return Ok(LoadMoreEventsBackwardsOutcome::Outdated);
+        }
 
         // If any in-memory chunk is a gap, don't load more events, and let the
         // caller resolve the gap.
@@ -358,8 +366,13 @@ impl PaginatedCache for Arc<RoomEventCacheInner> {
         events: Vec<Event>,
         prev_token: Option<String>,
         mut new_token: Option<String>,
+        is_current: impl Fn() -> bool + SendOutsideWasm + SyncOutsideWasm,
     ) -> Result<Option<BackPaginationOutcome>> {
         let mut state = self.state.write().await?;
+
+        if !is_current() {
+            return Ok(None);
+        }
 
         // Check that the previous token still exists; otherwise it's a sign
         // that the room's timeline has been cleared.

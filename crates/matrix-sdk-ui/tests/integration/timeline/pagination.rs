@@ -32,7 +32,7 @@ use matrix_sdk::{
 use matrix_sdk_test::{ALICE, JoinedRoomBuilder, User, async_test, event_factory::EventFactory};
 use matrix_sdk_ui::timeline::{AnyOtherStateEventContentChange, RoomExt, TimelineItemContent};
 use ruma::{
-    EventId,
+    EventId, event_id,
     events::{StateEventContentChange, room::message::MessageType},
     room_id, user_id,
 };
@@ -496,6 +496,53 @@ async fn test_wait_for_token() {
     // Make sure pagination was called (with the right parameters)
     drop(sync_mock_guard);
     server.server().verify().await;
+}
+
+#[async_test]
+async fn test_wait_for_token_then_reach_the_start() {
+    let room_id = room_id!("!a98sd12bjh:example.org");
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+
+    let f = EventFactory::new().room(room_id).sender(*ALICE);
+    let room = server.sync_joined_room(&client, room_id).await;
+    let timeline = room.timeline().await.unwrap();
+
+    // The only page before the synced event is the last one.
+    server
+        .mock_room_messages()
+        .match_from("prev_batch")
+        .ok(RoomMessagesResponseTemplate::default()
+            .events(vec![f.text_msg("first event").event_id(event_id!("$first"))]))
+        .expect(1)
+        .named("last page")
+        .mount()
+        .await;
+
+    // The limited sync that brings the token arrives while the pagination waits
+    // for it, and resets the pagination status.
+    let sync = async {
+        sleep(Duration::from_millis(100)).await;
+        server
+            .sync_room(
+                &client,
+                JoinedRoomBuilder::new(room_id)
+                    .add_timeline_event(f.text_msg("live event").event_id(event_id!("$live")))
+                    .set_timeline_prev_batch("prev_batch".to_owned())
+                    .set_timeline_limited(),
+            )
+            .await;
+    };
+    let (hit_start, _) = timeout(Duration::from_secs(4), async {
+        join(timeline.paginate_backwards(10), sync).await
+    })
+    .await
+    .unwrap();
+    assert!(hit_start.unwrap());
+
+    // The status says the same.
+    let (status, _) = timeline.live_back_pagination_status().await.unwrap();
+    assert_eq!(status, PaginationStatus::Idle { hit_timeline_start: true });
 }
 
 #[async_test]

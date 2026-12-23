@@ -798,15 +798,22 @@ mod tests {
 
 #[cfg(all(test, not(target_family = "wasm")))] // This uses the cross-process lock, so needs time support.
 mod timed_tests {
-    use std::{ops::Not, sync::Arc};
+    use std::{
+        ops::Not,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+    };
 
     use assert_matches::assert_matches;
+    use eyeball::SharedObservable;
     use eyeball_im::VectorDiff;
     use futures_util::FutureExt;
     use matrix_sdk_base::{
         RoomState,
         event_cache::{
-            Gap,
+            Event, Gap,
             store::{EventCacheStore as _, MemoryStore},
         },
         linked_chunk::{
@@ -816,7 +823,9 @@ mod timed_tests {
         store::StoreConfig,
         sync::Timeline,
     };
-    use matrix_sdk_common::cross_process_lock::CrossProcessLockConfig;
+    use matrix_sdk_common::{
+        SendOutsideWasm, SyncOutsideWasm, cross_process_lock::CrossProcessLockConfig,
+    };
     use matrix_sdk_test::{ALICE, BOB, User, async_test, event_factory::EventFactory};
     use ruma::{
         EventId, event_id,
@@ -830,11 +839,17 @@ mod timed_tests {
     use tokio::task::yield_now;
 
     use super::{
-        super::{super::TimelineVectorDiffs, pagination::LoadMoreEventsBackwardsOutcome},
-        MaybeReceiptEventContent, RoomEventCache, RoomEventCacheGenericUpdate,
+        super::{
+            super::{EventCacheDropHandles, Result, TimelineVectorDiffs},
+            pagination::{
+                BackPaginationOutcome, LoadMoreEventsBackwardsOutcome, PaginatedCache, Pagination,
+                PaginationStatus, SharedPaginationStatus,
+            },
+        },
+        MaybeReceiptEventContent, RoomEventCache, RoomEventCacheGenericUpdate, RoomEventCacheInner,
         RoomEventCacheUpdate,
     };
-    use crate::{assert_let_timeout, test_utils::client::MockClientBuilder};
+    use crate::{Client, assert_let_timeout, test_utils::client::MockClientBuilder};
 
     #[async_test]
     async fn test_write_to_storage() {
@@ -1632,6 +1647,174 @@ mod timed_tests {
         assert_eq!(outcome.events.len(), 1);
         assert_eq!(outcome.events[0].event_id(), Some(evid1));
         assert!(outcome.reached_start);
+    }
+
+    /// A room event cache with two events, `$1` and `$2`, each in its own chunk
+    /// in the store. Only the last chunk is loaded in memory.
+    async fn room_event_cache_with_two_chunks()
+    -> (Client, RoomEventCache, Arc<EventCacheDropHandles>) {
+        let room_id = room_id!("!galette:saucisse.bzh");
+        let f = EventFactory::new().room(room_id).sender(*ALICE);
+
+        // Fill the event cache store with two chunks of one event each.
+        let event_cache_store = MemoryStore::new();
+        event_cache_store
+            .handle_linked_chunk_updates(
+                LinkedChunkId::Room(room_id),
+                vec![
+                    Update::NewItemsChunk {
+                        previous: None,
+                        new: ChunkIdentifier::new(0),
+                        next: None,
+                    },
+                    Update::PushItems {
+                        at: Position::new(ChunkIdentifier::new(0), 0),
+                        items: vec![f.text_msg("hello").event_id(event_id!("$1")).into_event()],
+                    },
+                    Update::NewItemsChunk {
+                        previous: Some(ChunkIdentifier::new(0)),
+                        new: ChunkIdentifier::new(1),
+                        next: None,
+                    },
+                    Update::PushItems {
+                        at: Position::new(ChunkIdentifier::new(1), 0),
+                        items: vec![f.text_msg("world").event_id(event_id!("$2")).into_event()],
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+
+        let client = MockClientBuilder::new(None)
+            .on_builder(move |builder| {
+                builder.store_config(
+                    StoreConfig::new(CrossProcessLockConfig::MultiProcess {
+                        holder_name: "foo".to_owned(),
+                    })
+                    .event_cache_store(event_cache_store),
+                )
+            })
+            .build()
+            .await;
+
+        let event_cache = client.event_cache().unwrap();
+        client.base_client().get_or_create_room(room_id, RoomState::Joined);
+        let (room_event_cache, drop_handles) = event_cache.room(room_id).await.unwrap();
+
+        (client, room_event_cache, drop_handles)
+    }
+
+    #[async_test]
+    async fn test_pagination_restarts_when_the_room_shrinks_meanwhile() {
+        /// A cache that shrinks to its last chunk during the first pagination,
+        /// as a limited sync can do from another task.
+        #[derive(Clone)]
+        struct ShrinkOnce {
+            cache: Arc<RoomEventCacheInner>,
+            /// Shrink before the pagination loads its events, or after that but
+            /// before it has updated the pagination status.
+            before_loading: bool,
+            has_shrunk: Arc<AtomicBool>,
+        }
+
+        impl PaginatedCache for ShrinkOnce {
+            fn status(&self) -> &SharedObservable<SharedPaginationStatus> {
+                self.cache.status()
+            }
+
+            async fn load_more_events_backwards(
+                &self,
+                is_current: impl Fn() -> bool + SendOutsideWasm + SyncOutsideWasm,
+            ) -> Result<LoadMoreEventsBackwardsOutcome> {
+                let shrink = !self.has_shrunk.swap(true, Ordering::SeqCst);
+
+                if shrink && self.before_loading {
+                    self.cache.state.reload_no_preprocessing().await.unwrap();
+                }
+
+                let outcome = self.cache.load_more_events_backwards(is_current).await?;
+
+                if shrink && !self.before_loading {
+                    assert_matches!(
+                        outcome,
+                        LoadMoreEventsBackwardsOutcome::Events { reached_start: true, .. }
+                    );
+                    self.cache.state.reload_no_preprocessing().await.unwrap();
+                }
+
+                Ok(outcome)
+            }
+
+            async fn mark_has_waited_for_initial_prev_token(&self) -> Result<()> {
+                unreachable!()
+            }
+
+            async fn wait_for_prev_token(&self) {
+                unreachable!()
+            }
+
+            async fn paginate_backwards_with_network(
+                &self,
+                _batch_size: u16,
+                _prev_token: &Option<String>,
+            ) -> Result<Option<(Vec<Event>, Option<String>)>> {
+                unreachable!()
+            }
+
+            async fn conclude_backwards_pagination_from_disk(
+                &self,
+                events: Vec<Event>,
+                timeline_event_diffs: Vec<VectorDiff<Event>>,
+                reached_start: bool,
+            ) -> BackPaginationOutcome {
+                self.cache
+                    .conclude_backwards_pagination_from_disk(
+                        events,
+                        timeline_event_diffs,
+                        reached_start,
+                    )
+                    .await
+            }
+
+            async fn conclude_backwards_pagination_from_network(
+                &self,
+                _events: Vec<Event>,
+                _prev_token: Option<String>,
+                _new_token: Option<String>,
+                _is_current: impl Fn() -> bool + SendOutsideWasm + SyncOutsideWasm,
+            ) -> Result<Option<BackPaginationOutcome>> {
+                unreachable!()
+            }
+        }
+
+        for before_loading in [true, false] {
+            let (_client, room_event_cache, _drop_handles) =
+                room_event_cache_with_two_chunks().await;
+
+            let outcome = Pagination::new(ShrinkOnce {
+                cache: room_event_cache.inner.clone(),
+                before_loading,
+                has_shrunk: Default::default(),
+            })
+            .run_backwards_once(20)
+            .await
+            .unwrap();
+
+            // The returned event is really loaded, and the status is right.
+            assert!(outcome.reached_start);
+            assert_eq!(outcome.events.len(), 1);
+            assert_eq!(outcome.events[0].event_id(), Some(event_id!("$1")));
+
+            let events = room_event_cache.events().await.unwrap();
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[0].event_id(), Some(event_id!("$1")));
+            assert_eq!(events[1].event_id(), Some(event_id!("$2")));
+
+            assert_eq!(
+                room_event_cache.pagination().status().get(),
+                PaginationStatus::Idle { hit_timeline_start: true }
+            );
+        }
     }
 
     #[async_test]

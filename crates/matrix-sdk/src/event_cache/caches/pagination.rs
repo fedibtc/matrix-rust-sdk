@@ -145,26 +145,30 @@ where
             }
         }
 
-        let reset_status_on_drop_guard = ResetStatusOnDrop {
-            prev_status: Some(status_guard.clone()),
+        let id = PaginationId::default();
+
+        let end_status_guard = SetStatusOnDrop {
+            id: id.clone(),
+            prev_status: status_guard.clone(),
             pagination_status: status_observable.clone(),
         };
 
         let this = self.clone();
 
         let fut: Pin<Box<dyn SharedPaginationFuture>> = Box::pin(async move {
-            match this.paginate_backwards_impl(batch_size).await? {
+            match this.paginate_backwards_impl(batch_size, &end_status_guard).await? {
                 Some(outcome) => {
-                    // Back-pagination's over and successful, don't reset the
-                    // status to the previous value.
-                    reset_status_on_drop_guard.disarm();
-
-                    // Notify subscribers that pagination ended.
-                    this.cache.status().set(SharedPaginationStatus::Idle {
+                    // Back-pagination's over and successful: notify subscribers
+                    // that it ended, instead of resetting the status to the
+                    // previous value.
+                    let was_current = end_status_guard.finish(SharedPaginationStatus::Idle {
                         hit_timeline_start: outcome.reached_start,
                     });
 
-                    Ok(Some(outcome))
+                    // If the status has been reset since the events were
+                    // loaded, the cache has unloaded them again: don't return
+                    // them, restart instead.
+                    Ok(was_current.then_some(outcome))
                 }
 
                 None => Ok(None),
@@ -185,6 +189,7 @@ where
             &mut status_guard,
             SharedPaginationStatus::Paginating {
                 shared_task: SharedPaginationTask {
+                    id,
                     fut: shared_task.clone(),
                     _join_handle: Arc::new(AbortOnDrop::new(join_handle)),
                 },
@@ -202,19 +207,21 @@ where
     /// This method isn't concerned with setting the pagination status; only the
     /// caller is.
     ///
-    /// Returns `Ok(None)` if the pagination token used during a network
-    /// pagination has disappeared from the in-memory linked chunk after
-    /// handling the response.
+    /// Returns `Ok(None)` if the pagination must be restarted: either the
+    /// pagination token used during a network pagination has disappeared from
+    /// the in-memory linked chunk after handling the response, or the status
+    /// isn't about this pagination anymore.
     async fn paginate_backwards_impl(
         &self,
         batch_size: u16,
+        status_guard: &SetStatusOnDrop,
     ) -> Result<Option<BackPaginationOutcome>> {
         // A linked chunk might not be entirely loaded (if it's been
         // lazy-loaded). Try to load from disk/storage first, then from network
         // if disk/storage indicated there's no previous events chunk to load.
 
         loop {
-            match self.cache.load_more_events_backwards().await? {
+            match self.cache.load_more_events_backwards(|| status_guard.is_current()).await? {
                 LoadMoreEventsBackwardsOutcome::Gap {
                     prev_token,
                     waited_for_initial_prev_token,
@@ -253,8 +260,12 @@ where
 
                     // We have a gap, so resolve it with a network
                     // back-pagination.
-                    return self.paginate_backwards_with_network(batch_size, prev_token).await;
+                    return self
+                        .paginate_backwards_with_network(batch_size, prev_token, status_guard)
+                        .await;
                 }
+
+                LoadMoreEventsBackwardsOutcome::Outdated => return Ok(None),
 
                 LoadMoreEventsBackwardsOutcome::StartOfTimeline => {
                     return Ok(Some(BackPaginationOutcome { reached_start: true, events: vec![] }));
@@ -287,6 +298,7 @@ where
         &self,
         batch_size: u16,
         prev_token: Option<String>,
+        status_guard: &SetStatusOnDrop,
     ) -> Result<Option<BackPaginationOutcome>> {
         let Some((events, new_token)) =
             self.cache.paginate_backwards_with_network(batch_size, &prev_token).await?
@@ -298,7 +310,11 @@ where
             }));
         };
 
-        self.cache.conclude_backwards_pagination_from_network(events, prev_token, new_token).await
+        self.cache
+            .conclude_backwards_pagination_from_network(events, prev_token, new_token, || {
+                status_guard.is_current()
+            })
+            .await
     }
 }
 
@@ -312,6 +328,16 @@ impl<T: Future<Output = Result<Option<BackPaginationOutcome>>> + SendOutsideWasm
 {
 }
 
+/// Identifies a single pagination run.
+#[derive(Clone, Default)]
+struct PaginationId(Arc<()>);
+
+impl PartialEq for PaginationId {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 /// State for having a pagination run in the background, and be awaited upon by
 /// several tasks.
 ///
@@ -320,6 +346,9 @@ impl<T: Future<Output = Result<Option<BackPaginationOutcome>>> + SendOutsideWasm
 /// shared future.
 #[derive(Clone)]
 pub(in super::super) struct SharedPaginationTask {
+    /// Which pagination run this is.
+    id: PaginationId,
+
     /// The shared future for a pagination request running in the background, so
     /// that multiple callers can await it.
     fut: Shared<Pin<Box<dyn SharedPaginationFuture>>>,
@@ -344,8 +373,17 @@ pub(in super::super) enum SharedPaginationStatus {
 pub(in super::super) trait PaginatedCache {
     fn status(&self) -> &SharedObservable<SharedPaginationStatus>;
 
+    /// Load the previous chunk from the store, if any.
+    ///
+    /// Resetting the status and unloading events happen under the lock on the
+    /// state. So `is_current`, which tells whether the status is still about
+    /// the calling pagination, must be checked after having acquired this lock
+    /// and before changing anything: if the status is reset later, the cache has
+    /// since shrunk to its last chunk, and what this call has loaded may be
+    /// gone.
     fn load_more_events_backwards(
         &self,
+        is_current: impl Fn() -> bool + SendOutsideWasm + SyncOutsideWasm,
     ) -> impl Future<Output = Result<LoadMoreEventsBackwardsOutcome>> + SendOutsideWasm;
 
     fn mark_has_waited_for_initial_prev_token(
@@ -367,11 +405,17 @@ pub(in super::super) trait PaginatedCache {
         reached_start: bool,
     ) -> impl Future<Output = BackPaginationOutcome> + SendOutsideWasm;
 
+    /// Insert the events of a network response, and send the corresponding
+    /// update to the observers.
+    ///
+    /// Returns `Ok(None)` if the pagination must be restarted. See
+    /// [`Self::load_more_events_backwards`] about `is_current`.
     fn conclude_backwards_pagination_from_network(
         &self,
         events: Vec<Event>,
         prev_token: Option<String>,
         new_token: Option<String>,
+        is_current: impl Fn() -> bool + SendOutsideWasm + SyncOutsideWasm,
     ) -> impl Future<Output = Result<Option<BackPaginationOutcome>>> + SendOutsideWasm;
 }
 
@@ -390,25 +434,62 @@ pub enum PaginationStatus {
     Paginating,
 }
 
-/// Small RAII guard to reset the pagination status on drop, if not disarmed in
-/// the meanwhile.
-struct ResetStatusOnDrop {
-    prev_status: Option<SharedPaginationStatus>,
+/// Small RAII guard to set the pagination status when a pagination ends: to the
+/// status given to [`Self::finish`], or to the previous status if the
+/// pagination failed or was cancelled.
+///
+/// It does nothing if the status isn't about this pagination anymore. The cache
+/// may have reset the status in the meantime, because it has unloaded events:
+/// this pagination's result, like having reached the start of the timeline, is
+/// then outdated. Another pagination may even have started since.
+struct SetStatusOnDrop {
+    id: PaginationId,
+    prev_status: SharedPaginationStatus,
     pagination_status: SharedObservable<SharedPaginationStatus>,
 }
 
-impl ResetStatusOnDrop {
-    /// Make the RAII guard have no effect.
-    fn disarm(mut self) {
-        self.prev_status = None;
+impl SetStatusOnDrop {
+    /// Whether the status is still about this pagination.
+    fn is_current(&self) -> bool {
+        self.is_about_this_pagination(&self.pagination_status.read())
+    }
+
+    /// End the pagination with this status.
+    ///
+    /// Returns whether the status was still about this pagination.
+    fn finish(self, status: SharedPaginationStatus) -> bool {
+        self.set_if_current(status)
+    }
+
+    fn is_about_this_pagination(&self, status: &SharedPaginationStatus) -> bool {
+        matches!(
+            status,
+            SharedPaginationStatus::Paginating { shared_task } if shared_task.id == self.id
+        )
+    }
+
+    fn set_if_current(&self, status: SharedPaginationStatus) -> bool {
+        let mut status_guard = self.pagination_status.write();
+
+        if !self.is_about_this_pagination(&status_guard) {
+            return false;
+        }
+
+        let prev_status = ObservableWriteGuard::set(&mut status_guard, status);
+
+        // Release the lock before dropping the shared task, as this may run
+        // arbitrary destructors.
+        drop(status_guard);
+        drop(prev_status);
+
+        true
     }
 }
 
-impl Drop for ResetStatusOnDrop {
+impl Drop for SetStatusOnDrop {
     fn drop(&mut self) {
-        if let Some(status) = self.prev_status.take() {
-            let _ = self.pagination_status.set(status);
-        }
+        // This has no effect after `Self::finish`.
+        self.set_if_current(self.prev_status.clone());
     }
 }
 
@@ -442,6 +523,155 @@ pub(in super::super) enum LoadMoreEventsBackwardsOutcome {
     /// The start of the timeline has been reached.
     StartOfTimeline,
 
+    /// The pagination status isn't about this pagination anymore; nothing has
+    /// been loaded.
+    Outdated,
+
     /// Events have been inserted.
     Events { events: Vec<Event>, timeline_event_diffs: Vec<VectorDiff<Event>>, reached_start: bool },
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use std::{
+        collections::VecDeque,
+        sync::{Arc, Mutex},
+    };
+
+    use eyeball::SharedObservable;
+    use eyeball_im::VectorDiff;
+    use matrix_sdk_base::event_cache::Event;
+    use matrix_sdk_common::{SendOutsideWasm, SyncOutsideWasm};
+    use matrix_sdk_test::async_test;
+    use tokio::sync::oneshot;
+
+    use super::{
+        super::super::Result, BackPaginationOutcome, LoadMoreEventsBackwardsOutcome,
+        PaginatedCache, Pagination, SharedPaginationStatus,
+    };
+
+    /// A cache whose paginations reach the start of the timeline once the test
+    /// lets them.
+    #[derive(Clone)]
+    struct ControlledCache {
+        status: SharedObservable<SharedPaginationStatus>,
+        /// One receiver per pagination, in order.
+        gates: Arc<Mutex<VecDeque<oneshot::Receiver<()>>>>,
+    }
+
+    impl PaginatedCache for ControlledCache {
+        fn status(&self) -> &SharedObservable<SharedPaginationStatus> {
+            &self.status
+        }
+
+        async fn load_more_events_backwards(
+            &self,
+            _is_current: impl Fn() -> bool + SendOutsideWasm + SyncOutsideWasm,
+        ) -> Result<LoadMoreEventsBackwardsOutcome> {
+            let gate = self.gates.lock().unwrap().pop_front().unwrap();
+            gate.await.unwrap();
+            Ok(LoadMoreEventsBackwardsOutcome::StartOfTimeline)
+        }
+
+        async fn mark_has_waited_for_initial_prev_token(&self) -> Result<()> {
+            unreachable!()
+        }
+
+        async fn wait_for_prev_token(&self) {
+            unreachable!()
+        }
+
+        async fn paginate_backwards_with_network(
+            &self,
+            _batch_size: u16,
+            _prev_token: &Option<String>,
+        ) -> Result<Option<(Vec<Event>, Option<String>)>> {
+            unreachable!()
+        }
+
+        async fn conclude_backwards_pagination_from_disk(
+            &self,
+            _events: Vec<Event>,
+            _timeline_event_diffs: Vec<VectorDiff<Event>>,
+            _reached_start: bool,
+        ) -> BackPaginationOutcome {
+            unreachable!()
+        }
+
+        async fn conclude_backwards_pagination_from_network(
+            &self,
+            _events: Vec<Event>,
+            _prev_token: Option<String>,
+            _new_token: Option<String>,
+            _is_current: impl Fn() -> bool + SendOutsideWasm + SyncOutsideWasm,
+        ) -> Result<Option<BackPaginationOutcome>> {
+            unreachable!()
+        }
+    }
+
+    /// Start a pagination, reset the status as shrinking the cache does, then
+    /// start a second pagination.
+    ///
+    /// The first pagination is still awaited by its caller, so it isn't
+    /// cancelled.
+    macro_rules! two_paginations {
+        ($pagination:ident, $first:ident, $first_gate:ident, $second:ident, $second_gate:ident) => {
+            let ($first_gate, first_rx) = oneshot::channel();
+            let ($second_gate, second_rx) = oneshot::channel();
+
+            let $pagination = Pagination::new(ControlledCache {
+                status: SharedObservable::new(SharedPaginationStatus::Idle {
+                    hit_timeline_start: false,
+                }),
+                gates: Arc::new(Mutex::new(VecDeque::from([first_rx, second_rx]))),
+            });
+
+            let mut $first = Box::pin($pagination.run_backwards_once(20));
+            assert!(futures_util::poll!(&mut $first).is_pending());
+
+            $pagination
+                .cache
+                .status
+                .set(SharedPaginationStatus::Idle { hit_timeline_start: false });
+
+            let mut $second = Box::pin($pagination.run_backwards_once(20));
+            assert!(futures_util::poll!(&mut $second).is_pending());
+        };
+    }
+
+    #[async_test]
+    async fn test_superseded_pagination_does_not_change_the_status_when_it_ends() {
+        two_paginations!(pagination, first, first_gate, second, second_gate);
+
+        // The result of the first pagination is outdated, so its caller waits
+        // for the second one.
+        first_gate.send(()).unwrap();
+        assert!(futures_util::poll!(&mut first).is_pending());
+        assert!(matches!(pagination.cache.status.get(), SharedPaginationStatus::Paginating { .. }));
+
+        second_gate.send(()).unwrap();
+        assert!(second.await.unwrap().reached_start);
+        assert!(first.await.unwrap().reached_start);
+        assert!(matches!(
+            pagination.cache.status.get(),
+            SharedPaginationStatus::Idle { hit_timeline_start: true }
+        ));
+    }
+
+    #[async_test]
+    async fn test_superseded_pagination_does_not_change_the_status_when_it_is_dropped() {
+        two_paginations!(pagination, first, _first_gate, second, second_gate);
+
+        // Drop the last caller, and let the runtime drop the aborted task.
+        drop(first);
+        tokio::task::yield_now().await;
+        assert!(matches!(pagination.cache.status.get(), SharedPaginationStatus::Paginating { .. }));
+
+        second_gate.send(()).unwrap();
+        assert!(second.await.unwrap().reached_start);
+        assert!(matches!(
+            pagination.cache.status.get(),
+            SharedPaginationStatus::Idle { hit_timeline_start: true }
+        ));
+    }
 }
