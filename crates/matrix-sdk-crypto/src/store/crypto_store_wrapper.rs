@@ -47,6 +47,12 @@ pub(crate) struct CryptoStoreWrapper {
     /// Don't wait for another lock of the `OlmMachine` while holding this one.
     device_write_lock: Mutex<()>,
 
+    /// Held while user identities are written to the store, see
+    /// [`CryptoStoreWrapper::save_changes_with_new_olm_sessions`].
+    ///
+    /// Take this one before the `device_write_lock`.
+    identity_write_lock: Mutex<()>,
+
     /// The sender side of a broadcast stream that is notified whenever we get
     /// an update to an inbound group session.
     room_keys_received_sender: broadcast::Sender<Vec<RoomKeyInfo>>,
@@ -85,6 +91,7 @@ impl CryptoStoreWrapper {
             store: store.into_crypto_store(),
             sessions: SessionStore::new(),
             device_write_lock: Default::default(),
+            identity_write_lock: Default::default(),
             room_keys_received_sender,
             room_keys_withheld_received_sender,
             secrets_broadcaster,
@@ -134,16 +141,31 @@ impl CryptoStoreWrapper {
             })
             .collect();
 
+        // Whoever writes an identity changed a copy that they read earlier. In
+        // the meantime, someone else may have stored that our own identity is
+        // verified. So don't let anyone else write an identity between the check
+        // for this and our write.
+        let identity_guard = if changes.identities.is_empty() {
+            None
+        } else {
+            Some(self.identity_write_lock.lock().await)
+        };
+
         // If our own identity verified status changes we need to do some checks
         // on other identities. So remember the verification status before
         // processing the changes
-        let own_identity_was_verified_before_change = self
-            .store
-            .get_user_identity(self.user_id.as_ref())
-            .await?
-            .as_ref()
-            .and_then(|i| i.own())
-            .is_some_and(|own| own.is_verified());
+        let own_identity_before_change =
+            self.store.get_user_identity(self.user_id.as_ref()).await?.and_then(|i| i.into_own());
+        let own_identity_was_verified_before_change =
+            own_identity_before_change.as_ref().is_some_and(|own| own.is_verified());
+
+        if let Some(stored) = &own_identity_before_change {
+            for identity in changes.identities.new.iter().chain(&changes.identities.changed) {
+                if let Some(own) = identity.own() {
+                    own.keep_verification_of(stored);
+                }
+            }
+        }
 
         // We bump the index on a copy of the device and then store all of the
         // copy. If the device was deleted, or its trust state changed, between
@@ -240,6 +262,7 @@ impl CryptoStoreWrapper {
         }
 
         drop(device_guard);
+        drop(identity_guard);
 
         // If we updated our own public identity, log it for debugging purposes
         if tracing::level_enabled!(tracing::Level::DEBUG) {
