@@ -313,7 +313,7 @@ impl SecretStore {
         Ok(())
     }
 
-    async fn maybe_enable_backups(&self) -> Result<()> {
+    pub(crate) async fn maybe_enable_backups(&self) -> Result<()> {
         match self.get_secret(SecretName::RecoveryKey).await {
             Ok(Some(mut secret)) => {
                 let ret = self
@@ -403,6 +403,21 @@ impl SecretStore {
     /// [`Device`]: crate::encryption::identities::Device
     #[instrument(fields(user_id, device_id, cross_signing_status))]
     pub async fn import_secrets(&self) -> Result<()> {
+        // Import both, even if the first fails: the backup key does not depend
+        // on the cross-signing keys, and without it old messages can't be read.
+        // An error about the backup key comes first, so that a cross-signing
+        // error means that the backup key was fine.
+        let cross_signing = self.import_cross_signing_keys().await;
+        if let Err(e) = &cross_signing {
+            // The debug output of the error could contain a decrypted secret
+            warn!("Could not import the cross-signing keys from secret storage: {e}");
+        }
+
+        self.maybe_enable_backups().await?;
+        cross_signing
+    }
+
+    pub(crate) async fn import_cross_signing_keys(&self) -> Result<()> {
         let olm_machine = self.client.olm_machine().await;
         let olm_machine = olm_machine.as_ref().ok_or(crate::Error::NoOlmMachine)?;
 
@@ -458,8 +473,6 @@ impl SecretStore {
                 error!("Couldn't find our own device in the store");
             }
         }
-
-        self.maybe_enable_backups().await?;
 
         Ok(())
     }
