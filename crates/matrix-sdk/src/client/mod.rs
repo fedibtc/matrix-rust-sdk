@@ -821,6 +821,19 @@ impl Client {
         self.base_client().session_meta()
     }
 
+    /// Read the user and device IDs of the Olm account in the crypto store.
+    ///
+    /// This can be used before login if the session was lost but the device
+    /// keys were persisted. Check the user ID (including the server name)
+    /// before requesting that device ID again. This does not authenticate the
+    /// user or change [`Self::session_meta`].
+    ///
+    /// Returns `None` if there is no account. Store errors are propagated.
+    #[cfg(feature = "e2e-encryption")]
+    pub async fn stored_olm_account_meta(&self) -> Result<Option<SessionMeta>> {
+        Ok(self.base_client().stored_olm_account_meta().await?)
+    }
+
     /// Returns a receiver that gets events for each room info update. To watch
     /// for new events, use `receiver.resubscribe()`.
     pub fn room_info_notable_update_receiver(&self) -> broadcast::Receiver<RoomInfoNotableUpdate> {

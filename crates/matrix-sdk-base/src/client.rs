@@ -334,6 +334,18 @@ impl BaseClient {
         self.state_store.session_meta()
     }
 
+    /// Read the user and device IDs of the Olm account in the crypto store.
+    ///
+    /// Unlike [`Self::session_meta`], this also works before activation.
+    /// Returns `None` for an empty store and an error if the read failed.
+    #[cfg(feature = "e2e-encryption")]
+    pub async fn stored_olm_account_meta(&self) -> Result<Option<SessionMeta>> {
+        Ok(self.crypto_store.load_account().await?.map(|account| SessionMeta {
+            user_id: account.user_id().to_owned(),
+            device_id: account.device_id().to_owned(),
+        }))
+    }
+
     /// Get all the rooms this client knows about.
     pub fn rooms(&self) -> Vec<Room> {
         self.state_store.rooms()

@@ -1717,6 +1717,35 @@ async fn test_restore_room() {
 }
 
 #[async_test]
+#[cfg(all(feature = "sqlite", feature = "e2e-encryption"))]
+async fn test_stored_olm_account_meta_before_login() {
+    let tempdir = tempdir().unwrap();
+    let server = MatrixMockServer::new().await;
+    let builder = || {
+        server
+            .client_builder()
+            .unlogged()
+            .on_builder(|builder| builder.sqlite_store(tempdir.path(), None))
+    };
+
+    let client = builder().build().await;
+    assert_eq!(client.stored_olm_account_meta().await.unwrap(), None);
+    let session = mock_matrix_session();
+    let expected = session.meta.clone();
+    client.restore_session(session).await.unwrap();
+    drop(client);
+
+    let client = builder().build().await;
+    assert_eq!(client.stored_olm_account_meta().await.unwrap(), Some(expected));
+    assert_eq!(client.session_meta(), None);
+    assert!(!client.matrix_auth().logged_in());
+
+    // A failed read must not look like a fresh store.
+    client.pause().await.unwrap();
+    assert!(client.stored_olm_account_meta().await.is_err());
+}
+
+#[async_test]
 #[cfg(feature = "sqlite")]
 async fn test_client_pause_resume_with_sqlite_store() {
     let tempdir = tempdir().unwrap();
