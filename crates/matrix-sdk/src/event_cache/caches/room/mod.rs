@@ -429,6 +429,7 @@ impl RoomEventCacheInner {
             read_receipts,
             ambiguity_changes,
             avatar_changes,
+            false,
         )
         .await
     }
@@ -444,6 +445,15 @@ impl RoomEventCacheInner {
         // gap can be inserted properly: it is impossible to compute a
         // `prev_batch` token here.
         if state.room_linked_chunk().events().next().is_some() {
+            // The sync can be faster than the response to the send request.
+            // Then the event is already where it belongs. Inserting it again
+            // would move it after the events that came with or after it.
+            if let Some(event_id) = event.event_id()
+                && state.contains_event(event_id).await?
+            {
+                return Ok(());
+            }
+
             return self
                 .handle_timeline_inner(
                     state,
@@ -451,6 +461,7 @@ impl RoomEventCacheInner {
                     MaybeReceiptEventContent::none(),
                     BTreeMap::new(),
                     None,
+                    true,
                 )
                 .await;
         }
@@ -465,6 +476,7 @@ impl RoomEventCacheInner {
         read_receipts: MaybeReceiptEventContent,
         ambiguity_changes: BTreeMap<OwnedEventId, AmbiguityChange>,
         avatar_changes: Option<BTreeMap<OwnedUserId, Option<OwnedMxcUri>>>,
+        is_sent_event: bool,
     ) -> Result<()> {
         if timeline.events.is_empty()
             && timeline.prev_batch.is_none()
@@ -478,7 +490,7 @@ impl RoomEventCacheInner {
         trace!("adding new events");
 
         let (stored_prev_batch_token, timeline_event_diffs) =
-            state.handle_sync(timeline, &read_receipts).await?;
+            state.handle_sync(timeline, &read_receipts, is_sent_event).await?;
 
         // Now that all events have been added, we can trigger the
         // `pagination_token_notifier`.
@@ -829,8 +841,11 @@ mod timed_tests {
     };
     use matrix_sdk_test::{ALICE, BOB, User, async_test, event_factory::EventFactory};
     use ruma::{
-        EventId, event_id,
-        events::{AnySyncMessageLikeEvent, AnySyncTimelineEvent},
+        EventId, UserId, event_id,
+        events::{
+            AnySyncMessageLikeEvent, AnySyncTimelineEvent,
+            room::message::RedactedRoomMessageEventContent,
+        },
         room_id,
         serde::Raw,
         user_id,
@@ -850,7 +865,13 @@ mod timed_tests {
         MaybeReceiptEventContent, RoomEventCache, RoomEventCacheGenericUpdate, RoomEventCacheInner,
         RoomEventCacheUpdate,
     };
-    use crate::{Client, assert_let_timeout, test_utils::client::MockClientBuilder};
+    use crate::{
+        Client, assert_let_timeout,
+        test_utils::{
+            client::MockClientBuilder,
+            mocks::{MatrixMockServer, RoomMessagesResponseTemplate},
+        },
+    };
 
     #[async_test]
     async fn test_write_to_storage() {
@@ -1517,6 +1538,336 @@ mod timed_tests {
             assert_eq!(num_gaps, 1);
             assert_eq!(num_events, 2);
         }
+    }
+
+    /// Receive a sync with these events, limited if there is a prev-batch
+    /// token.
+    async fn sync(room_event_cache: &RoomEventCache, prev_batch: Option<&str>, events: Vec<Event>) {
+        room_event_cache
+            .handle_joined_room_update(
+                Timeline {
+                    limited: prev_batch.is_some(),
+                    prev_batch: prev_batch.map(ToOwned::to_owned),
+                    events,
+                },
+                MaybeReceiptEventContent::none(),
+                Default::default(),
+                Default::default(),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+    }
+
+    /// The events of the room, as its observers and as the store have them.
+    async fn event_ids(room_event_cache: &RoomEventCache) -> Vec<String> {
+        let ids = |events: Vec<Event>| {
+            events.iter().map(|event| event.event_id().unwrap().to_string()).collect::<Vec<_>>()
+        };
+        let in_memory = ids(room_event_cache.events().await.unwrap());
+
+        // Load what the store has.
+        let state = room_event_cache.inner.state.read().await.unwrap();
+        let chunks = state
+            .store
+            .load_all_chunks(LinkedChunkId::Room(&room_event_cache.inner.room_id))
+            .await
+            .unwrap();
+        // The store returns the chunks by identifier, so link them.
+        let chunks = from_all_chunks::<128, _, _>(chunks).unwrap().unwrap();
+        let in_store = chunks
+            .chunks()
+            .flat_map(|chunk| match chunk.content() {
+                ChunkContent::Items(events) => ids(events.clone()),
+                ChunkContent::Gap(_) => vec!["gap".to_owned()],
+            })
+            .collect::<Vec<_>>();
+        assert!(in_store.ends_with(&in_memory), "{in_memory:?} in memory, {in_store:?} in store");
+
+        in_store
+    }
+
+    #[async_test]
+    async fn test_sync_keeps_the_order_of_events_from_the_send_queue() {
+        let room_id = room_id!("!galette:saucisse.bzh");
+
+        for prev_batch in [None, Some("raclette")] {
+            let client = MockClientBuilder::new(None).build().await;
+            let own_user_id = client.user_id().unwrap().to_owned();
+            let event_cache = client.event_cache().unwrap();
+            client.base_client().get_or_create_room(room_id, RoomState::Joined);
+            let (room_event_cache, _drop_handles) = event_cache.room(room_id).await.unwrap();
+
+            let f = EventFactory::new().room(room_id);
+            let event = |sender: &UserId, id: &str| {
+                f.text_msg(id)
+                    .sender(sender)
+                    .event_id(<&EventId>::try_from(id).unwrap())
+                    .into_event()
+            };
+            let mine = |id| event(&own_user_id, id);
+
+            sync(&room_event_cache, None, vec![event(*ALICE, "$alice1")]).await;
+
+            // The server has accepted two events of ours.
+            room_event_cache.insert_sent_event_from_send_queue(mine("$mine1")).await.unwrap();
+            room_event_cache.insert_sent_event_from_send_queue(mine("$mine2")).await.unwrap();
+
+            // A sync response built before the second one was sent.
+            sync(&room_event_cache, prev_batch, vec![event(*BOB, "$bob"), mine("$mine1")]).await;
+
+            let mut expected = vec!["$alice1"];
+            expected.extend(prev_batch.map(|_| "gap"));
+            expected.extend(["$bob", "$mine1", "$mine2"]);
+            assert_eq!(event_ids(&room_event_cache).await, expected);
+
+            // The same, with nothing but our own event.
+            room_event_cache.insert_sent_event_from_send_queue(mine("$mine3")).await.unwrap();
+            sync(&room_event_cache, None, vec![mine("$mine2")]).await;
+            expected.push("$mine3");
+            assert_eq!(event_ids(&room_event_cache).await, expected);
+
+            // An event of ours that the next sync doesn't mention stays where
+            // it is, until its own sync comes.
+            sync(&room_event_cache, None, vec![event(*BOB, "$bob2")]).await;
+            sync(&room_event_cache, None, vec![mine("$mine3")]).await;
+            expected.pop();
+            expected.extend(["$bob2", "$mine3"]);
+            assert_eq!(event_ids(&room_event_cache).await, expected);
+        }
+    }
+
+    #[async_test]
+    async fn test_sync_keeps_the_order_of_events_from_the_send_queue_after_unloading() {
+        let room_id = room_id!("!galette:saucisse.bzh");
+        let client = MockClientBuilder::new(None).build().await;
+        let own_user_id = client.user_id().unwrap().to_owned();
+        let event_cache = client.event_cache().unwrap();
+        client.base_client().get_or_create_room(room_id, RoomState::Joined);
+        let (room_event_cache, _drop_handles) = event_cache.room(room_id).await.unwrap();
+
+        let f = EventFactory::new().room(room_id);
+        let event = |sender: &UserId, id: &str| {
+            f.text_msg(id).sender(sender).event_id(<&EventId>::try_from(id).unwrap()).into_event()
+        };
+        let mine = |id| event(&own_user_id, id);
+
+        sync(&room_event_cache, None, vec![event(*ALICE, "$alice1")]).await;
+        room_event_cache.insert_sent_event_from_send_queue(mine("$mine1")).await.unwrap();
+
+        // `$mine1` is in the store only after this.
+        sync(&room_event_cache, Some("raclette"), vec![event(*BOB, "$bob")]).await;
+        assert_eq!(room_event_cache.events().await.unwrap().len(), 1);
+
+        room_event_cache.insert_sent_event_from_send_queue(mine("$mine2")).await.unwrap();
+        sync(&room_event_cache, None, vec![mine("$mine1")]).await;
+        assert_eq!(
+            event_ids(&room_event_cache).await,
+            ["$alice1", "gap", "$bob", "$mine1", "$mine2"]
+        );
+    }
+
+    #[async_test]
+    async fn test_sync_does_not_move_own_events_that_were_synced() {
+        let room_id = room_id!("!galette:saucisse.bzh");
+        let client = MockClientBuilder::new(None).build().await;
+        let own_user_id = client.user_id().unwrap().to_owned();
+        let event_cache = client.event_cache().unwrap();
+        client.base_client().get_or_create_room(room_id, RoomState::Joined);
+        let (room_event_cache, _drop_handles) = event_cache.room(room_id).await.unwrap();
+
+        let f = EventFactory::new().room(room_id);
+        let event = |sender: &UserId, id: &str| {
+            f.text_msg(id).sender(sender).event_id(<&EventId>::try_from(id).unwrap()).into_event()
+        };
+        let mine = |id| event(&own_user_id, id);
+
+        sync(&room_event_cache, None, vec![event(*ALICE, "$alice1")]).await;
+
+        // `$other` was sent before `$mine`, but not by the send queue, for
+        // example from another device. Its sync is slower than the response to
+        // the send request of `$mine`.
+        room_event_cache.insert_sent_event_from_send_queue(mine("$mine")).await.unwrap();
+        sync(&room_event_cache, None, vec![mine("$other")]).await;
+        sync(&room_event_cache, None, vec![mine("$mine"), event(*BOB, "$bob")]).await;
+        assert_eq!(event_ids(&room_event_cache).await, ["$alice1", "$other", "$mine", "$bob"]);
+        let room = client.get_room(room_id).unwrap();
+        assert_eq!(room.num_unread_messages(), 1);
+
+        // `$mine2` is in the gap of a limited sync, thus older than `$bob2`.
+        room_event_cache.insert_sent_event_from_send_queue(mine("$mine2")).await.unwrap();
+        sync(&room_event_cache, Some("raclette"), vec![event(*BOB, "$bob2")]).await;
+        room_event_cache.insert_sent_event_from_send_queue(mine("$mine3")).await.unwrap();
+        sync(&room_event_cache, None, vec![mine("$mine3")]).await;
+        assert_eq!(
+            event_ids(&room_event_cache).await,
+            ["$alice1", "$other", "$mine", "$bob", "$mine2", "gap", "$bob2", "$mine3"]
+        );
+    }
+
+    #[async_test]
+    async fn test_pagination_moves_a_sent_event_that_the_sync_has_skipped() {
+        let room_id = room_id!("!galette:saucisse.bzh");
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let own_user_id = client.user_id().unwrap().to_owned();
+        let event_cache = client.event_cache().unwrap();
+        client.base_client().get_or_create_room(room_id, RoomState::Joined);
+        let (room_event_cache, _drop_handles) = event_cache.room(room_id).await.unwrap();
+
+        let f = EventFactory::new().room(room_id);
+        let event = |sender: &UserId, id: &str| {
+            f.text_msg(id).sender(sender).event_id(<&EventId>::try_from(id).unwrap()).into_event()
+        };
+        let mine = |id| event(&own_user_id, id);
+
+        sync(&room_event_cache, None, vec![event(*ALICE, "$alice1"), mine("$mine1")]).await;
+
+        // The server has accepted `$mine2`, but its response got lost. Then a
+        // limited sync skips it, and the retry succeeds after that.
+        sync(&room_event_cache, Some("raclette"), vec![event(*ALICE, "$alice2")]).await;
+        room_event_cache.insert_sent_event_from_send_queue(mine("$mine2")).await.unwrap();
+        assert_eq!(
+            event_ids(&room_event_cache).await,
+            ["$alice1", "$mine1", "gap", "$alice2", "$mine2"]
+        );
+
+        server
+            .mock_room_messages()
+            .match_from("raclette")
+            .ok(RoomMessagesResponseTemplate::default().events(vec![
+                f.text_msg("$mine2").sender(&own_user_id).event_id(event_id!("$mine2")),
+                f.text_msg("$mine1").sender(&own_user_id).event_id(event_id!("$mine1")),
+                f.text_msg("$alice1").sender(*ALICE).event_id(event_id!("$alice1")),
+            ]))
+            .mock_once()
+            .mount()
+            .await;
+        room_event_cache.pagination().run_backwards_until(20).await.unwrap();
+
+        assert_eq!(event_ids(&room_event_cache).await, ["$alice1", "$mine1", "$mine2", "$alice2"]);
+
+        // The next sync doesn't move it again.
+        sync(&room_event_cache, None, vec![event(*BOB, "$bob")]).await;
+        assert_eq!(
+            event_ids(&room_event_cache).await,
+            ["$alice1", "$mine1", "$mine2", "$alice2", "$bob"]
+        );
+    }
+
+    #[async_test]
+    async fn test_pagination_moves_a_skipped_sent_event_with_its_redaction_and_timestamp() {
+        let room_id = room_id!("!galette:saucisse.bzh");
+
+        // With `$bob`, which is new, the page isn't only made of known events.
+        for (redacted_in, with_new_event) in [
+            ("sync", false),
+            ("page", false),
+            ("", false),
+            ("sync", true),
+            ("page", true),
+            ("", true),
+        ] {
+            let server = MatrixMockServer::new().await;
+            let client = server.client_builder().build().await;
+            let own_user_id = client.user_id().unwrap().to_owned();
+            let event_cache = client.event_cache().unwrap();
+            client.base_client().get_or_create_room(room_id, RoomState::Joined);
+            let (room_event_cache, _drop_handles) = event_cache.room(room_id).await.unwrap();
+
+            let f = EventFactory::new().room(room_id);
+            let text = |sender: &UserId, id: &str| {
+                f.text_msg(id).sender(sender).event_id(<&EventId>::try_from(id).unwrap())
+            };
+            let mine = |id| text(&own_user_id, id).into_event();
+
+            sync(&room_event_cache, None, vec![text(*ALICE, "$alice1").into_event()]).await;
+
+            // The sync skips `$mine1`. A later sync has `$mine2`, which was
+            // sent after it.
+            sync(&room_event_cache, Some("raclette"), vec![text(*ALICE, "$alice2").into_event()])
+                .await;
+            room_event_cache.insert_sent_event_from_send_queue(mine("$mine1")).await.unwrap();
+            room_event_cache.insert_sent_event_from_send_queue(mine("$mine2")).await.unwrap();
+            sync(&room_event_cache, None, vec![mine("$mine2")]).await;
+
+            let page_event = if redacted_in == "sync" {
+                let redaction = f
+                    .redaction(event_id!("$mine1"))
+                    .sender(*ALICE)
+                    .event_id(event_id!("$redaction"));
+                sync(&room_event_cache, None, vec![redaction.into_event()]).await;
+                // The page is older than the redaction.
+                text(&own_user_id, "$mine1").into_raw_timeline()
+            } else if redacted_in == "page" {
+                f.redacted(&own_user_id, RedactedRoomMessageEventContent::new())
+                    .event_id(event_id!("$mine1"))
+                    .into_raw_timeline()
+            } else {
+                text(&own_user_id, "$mine1").server_ts(1).into_raw_timeline()
+            };
+            let mut page = vec![page_event];
+            if with_new_event {
+                page.push(text(*BOB, "$bob").into_raw_timeline());
+            }
+            page.push(text(*ALICE, "$alice1").into_raw_timeline());
+            server
+                .mock_room_messages()
+                .match_from("raclette")
+                .ok(RoomMessagesResponseTemplate::default().events(page))
+                .mock_once()
+                .mount()
+                .await;
+            room_event_cache.pagination().run_backwards_until(20).await.unwrap();
+
+            let mut expected = vec!["$alice1"];
+            expected.extend(with_new_event.then_some("$bob"));
+            expected.extend(["$mine1", "$alice2", "$mine2"]);
+            if redacted_in == "sync" {
+                expected.push("$redaction");
+            }
+            assert_eq!(event_ids(&room_event_cache).await, expected);
+
+            let events = room_event_cache.events().await.unwrap();
+            let moved = events.iter().find(|e| e.event_id() == Some(event_id!("$mine1"))).unwrap();
+            let is_redacted = moved.raw().deserialize().unwrap().is_redacted();
+            assert_eq!(is_redacted, !redacted_in.is_empty(), "{redacted_in}, {with_new_event}");
+
+            if !is_redacted {
+                // The send queue can't know when the server got the event.
+                let server_ts = moved.raw().get_field::<u64>("origin_server_ts").unwrap();
+                assert_eq!(server_ts, Some(1), "{with_new_event}");
+            }
+        }
+    }
+
+    #[async_test]
+    async fn test_sent_event_is_not_moved_when_the_sync_was_faster() {
+        let room_id = room_id!("!galette:saucisse.bzh");
+        let client = MockClientBuilder::new(None).build().await;
+        let own_user_id = client.user_id().unwrap().to_owned();
+        let event_cache = client.event_cache().unwrap();
+        client.base_client().get_or_create_room(room_id, RoomState::Joined);
+        let (room_event_cache, _drop_handles) = event_cache.room(room_id).await.unwrap();
+
+        let f = EventFactory::new().room(room_id);
+        let event = |sender: &UserId, id: &str| {
+            f.text_msg(id).sender(sender).event_id(<&EventId>::try_from(id).unwrap()).into_event()
+        };
+
+        sync(
+            &room_event_cache,
+            None,
+            vec![event(&own_user_id, "$mine1"), event(*ALICE, "$alice1")],
+        )
+        .await;
+
+        // The response to the send request comes last.
+        room_event_cache
+            .insert_sent_event_from_send_queue(event(&own_user_id, "$mine1"))
+            .await
+            .unwrap();
+        assert_eq!(event_ids(&room_event_cache).await, ["$mine1", "$alice1"]);
     }
 
     #[async_test]

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::iter::empty;
+use std::{iter::empty, mem};
 
 use eyeball::SharedObservable;
 use eyeball_im::VectorDiff;
@@ -20,8 +20,8 @@ use matrix_sdk_base::{
     RoomInfoNotableUpdateReasons, apply_redaction,
     event_cache::{Event, Gap, store::EventCacheStoreLockGuard},
     linked_chunk::{
-        ChunkContent, ChunkIdentifierGenerator, LinkedChunkId, OwnedLinkedChunkId, Position,
-        Update, lazy_loader,
+        ChunkContent, ChunkIdentifier, ChunkIdentifierGenerator, LinkedChunkId, OwnedLinkedChunkId,
+        Position, Update, lazy_loader,
     },
     serde_helpers::extract_redaction_target,
     sync::Timeline,
@@ -104,6 +104,12 @@ pub struct RoomEventCacheState {
     /// we try to run backward pagination. We reset that upon clearing the
     /// timeline events.
     waited_for_initial_prev_token: bool,
+
+    /// The events that the send queue has inserted, and that no sync has
+    /// brought yet, from the oldest to the newest.
+    ///
+    /// See [`Self::take_newer_sent_events`].
+    sent_event_ids: Vec<OwnedEventId>,
 
     /// A handle for subscribers.
     subscribers_handle: SubscribersHandle,
@@ -198,6 +204,7 @@ impl RoomEventCacheState {
             linked_chunk_update_sender,
             room_version_rules,
             waited_for_initial_prev_token: false,
+            sent_event_ids: Vec::new(),
             subscribers_handle: Default::default(),
             back_pagination_queue,
             on_batch_persisted,
@@ -207,6 +214,71 @@ impl RoomEventCacheState {
     /// Return a read-only reference to the underlying room linked chunk.
     pub fn room_linked_chunk(&self) -> &EventLinkedChunk {
         &self.room_linked_chunk
+    }
+
+    /// Given the events of a sync, return the events that the send queue has
+    /// inserted and that are newer than this sync, if we can tell.
+    ///
+    /// The send queue inserts a sent event as soon as the server has accepted
+    /// it. A sync response that was built earlier can come later. If the last
+    /// sent event it has is A, then the events that were sent after A are newer
+    /// than the whole response. If it has none of the sent events, we can't
+    /// tell: they can also be in the gap before a limited sync. They keep their
+    /// position until their own sync comes.
+    fn take_newer_sent_events(&mut self, events: &[Event]) -> Vec<OwnedEventId> {
+        let last_synced = self.sent_event_ids.iter().rposition(|sent_event_id| {
+            events.iter().any(|event| event.event_id() == Some(sent_event_id))
+        });
+
+        match last_synced {
+            Some(last_synced) => {
+                let newer = self.sent_event_ids.split_off(last_synced + 1);
+                // Keep the older ones that no sync has brought: a limited sync
+                // can have skipped them, see
+                // [`Self::take_sent_events_after_gap`].
+                self.sent_event_ids.retain(|sent_event_id| {
+                    !events.iter().any(|event| event.event_id() == Some(sent_event_id))
+                });
+                self.sent_event_ids.extend(newer.iter().cloned());
+                newer
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// Given the events of a back-pagination from this gap, return the ones
+    /// that the send queue has inserted, that no sync has brought yet, and that
+    /// are after the gap in memory.
+    ///
+    /// They are all known to the server now, so forget them.
+    pub fn take_sent_events_after_gap(
+        &mut self,
+        gap_id: ChunkIdentifier,
+        events: &[Event],
+    ) -> Vec<OwnedEventId> {
+        let paginated = |id: &OwnedEventId| events.iter().any(|event| event.event_id() == Some(id));
+
+        if !self.sent_event_ids.iter().any(paginated) {
+            return Vec::new();
+        }
+
+        let after_gap = self
+            .room_linked_chunk
+            .chunks()
+            .skip_while(|chunk| chunk.identifier() != gap_id)
+            .filter_map(|chunk| match chunk.content() {
+                ChunkContent::Items(events) => Some(events),
+                ChunkContent::Gap(_) => None,
+            })
+            .flatten()
+            .filter_map(|event| event.event_id().map(ToOwned::to_owned))
+            .collect::<Vec<_>>();
+
+        let (in_page, not_seen): (Vec<_>, Vec<_>) =
+            mem::take(&mut self.sent_event_ids).into_iter().partition(paginated);
+        self.sent_event_ids = not_seen;
+
+        in_page.into_iter().filter(|id| after_gap.contains(id)).collect()
     }
 }
 
@@ -337,6 +409,19 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         find_event(event_id, &self.room_id, &self.room_linked_chunk, &self.store).await
     }
 
+    /// Whether the timeline of this room has this event, in memory or in the
+    /// store.
+    pub async fn contains_event(&self, event_id: &EventId) -> Result<bool, EventCacheError> {
+        Ok(!self
+            .store
+            .filter_duplicated_events(
+                LinkedChunkId::Room(&self.state.room_id),
+                vec![event_id.to_owned()],
+            )
+            .await?
+            .is_empty())
+    }
+
     /// Reload the room: only the last events will be reloaded, shrinking the
     /// in-memory size of the cache.
     ///
@@ -359,6 +444,7 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
                 // the start of the timeline, since we don't know about that
                 // anymore.
                 *self.waited_for_initial_prev_token_mut() = false;
+                self.state.sent_event_ids.clear();
 
                 // Note: this may cancel an ongoing pagination.
                 self.state
@@ -574,12 +660,13 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         &mut self,
         mut timeline: Timeline,
         read_receipt_event: &MaybeReceiptEventContent,
+        is_sent_event: bool,
     ) -> Result<(bool, Vec<VectorDiff<Event>>), EventCacheError> {
         let mut prev_batch_token = timeline.prev_batch.take();
 
         let DeduplicationOutcome {
             all_events: events,
-            in_memory_duplicated_event_ids,
+            mut in_memory_duplicated_event_ids,
             in_store_duplicated_event_ids,
             non_empty_all_duplicates: all_duplicates,
         } = filter_duplicate_events(
@@ -590,6 +677,15 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
             timeline.events,
         )
         .await?;
+
+        let newer_sent_event_ids = if is_sent_event {
+            self.state
+                .sent_event_ids
+                .extend(events.iter().filter_map(|event| event.event_id().map(ToOwned::to_owned)));
+            Vec::new()
+        } else {
+            self.state.take_newer_sent_events(&events)
+        };
 
         // If the timeline isn't limited, and we already knew about some past
         // events, then this definitely knows what the timeline head is (either
@@ -630,6 +726,22 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
             self.state.waited_for_initial_prev_token = true;
         }
 
+        // The sync has events that the send queue has inserted earlier, and
+        // which are added again at the back. Move the ones that were sent after
+        // them too, so that they stay behind.
+        let mut newer_sent_events = Vec::new();
+
+        if !newer_sent_event_ids.is_empty() {
+            for (position, event) in self.state.room_linked_chunk.events() {
+                if let Some(event_id) = event.event_id()
+                    && newer_sent_event_ids.iter().any(|id| id == event_id)
+                {
+                    in_memory_duplicated_event_ids.push((event_id.to_owned(), position));
+                    newer_sent_events.push(event.clone());
+                }
+            }
+        }
+
         // Remove the old duplicated events.
         //
         // We don't have to worry the removals can change the position of the
@@ -641,6 +753,9 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
             prev_batch_token.map(|prev_token| Gap { token: prev_token }),
             &events,
         );
+        if !newer_sent_events.is_empty() {
+            self.state.room_linked_chunk.push_live_events(None, &newer_sent_events);
+        }
 
         // Update the store.
         self.propagate_changes().await?;

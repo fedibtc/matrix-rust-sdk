@@ -383,7 +383,7 @@ impl PaginatedCache for Arc<RoomEventCacheInner> {
 
         let DeduplicationOutcome {
             all_events: mut events,
-            in_memory_duplicated_event_ids,
+            mut in_memory_duplicated_event_ids,
             in_store_duplicated_event_ids,
             non_empty_all_duplicates: all_duplicates,
         } = filter_duplicate_events(
@@ -409,14 +409,48 @@ impl PaginatedCache for Arc<RoomEventCacheInner> {
         // timeline ordering of [D, E, F, A, B, C], which is incorrect. So we do
         // have to remove all the events, in case this happens (see also #4746).
 
+        // Events that the send queue has inserted after the gap, while the
+        // server has them before it. That happens when the sync has skipped
+        // them: only this page tells where they belong.
+        let misplaced_event_ids = match prev_gap_id {
+            Some(gap_id) => state.state.take_sent_events_after_gap(gap_id, &events),
+            None => Vec::new(),
+        };
+
+        // The page can be older than a redaction that a sync has brought
+        // meanwhile. Then move the redacted event that we have. Otherwise take
+        // the one of the page: only the server knows its timestamp.
+        for event in &mut events {
+            let is_redacted =
+                |event: &Event| event.raw().deserialize().is_ok_and(|event| event.is_redacted());
+
+            if event.event_id().is_some_and(|id| misplaced_event_ids.iter().any(|m| m == id))
+                && !is_redacted(event)
+                && let Some((_, known)) = state
+                    .room_linked_chunk()
+                    .events()
+                    .find(|(_, known)| known.event_id() == event.event_id())
+                && is_redacted(known)
+            {
+                *event = known.clone();
+            }
+        }
+
         if !all_duplicates {
             // Let's forget all the previous events.
             state
                 .remove_events(in_memory_duplicated_event_ids, in_store_duplicated_event_ids)
                 .await?;
         } else {
-            // All new events are duplicated, they can all be ignored.
-            events.clear();
+            // All new events are duplicated, they can all be ignored, except
+            // the ones that must move to where the gap is.
+            in_memory_duplicated_event_ids
+                .retain(|(event_id, _)| misplaced_event_ids.contains(event_id));
+            events.retain(|event| {
+                event.event_id().is_some_and(|id| misplaced_event_ids.iter().any(|m| m == id))
+            });
+
+            state.remove_events(in_memory_duplicated_event_ids, Vec::new()).await?;
             // The gap can be ditched too, as it won't be useful to backpaginate
             // any further.
             new_token = None;
