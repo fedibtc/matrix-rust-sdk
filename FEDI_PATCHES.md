@@ -239,6 +239,20 @@ Each entry says why Fedi needs the patch, what it changes, and when it can be dr
 - **Change:** sends the updates while the lock is held.
 - **Drop when:** the base includes upstream `a3c981c84` and `716c8f44a`, which fix the same problem.
 
+### Sent messages wait for the server's order
+
+The commit that adds this entry
+
+- **Why:** the send queue added every message the server had accepted to the end of the room's events in the event cache. But a sync that was on its way could still bring older messages, or the sent ones in another order. The cache kept its own order for good, also after a restart: with several messages sent quickly on a slow network, people in a chat saw them in different orders.
+- **Change:** the event cache keeps sent events in a separate stored list, `LinkedChunkId::Sent`, until a sync or a pagination brings them. The events of a room then only ever have the order of the server.
+  - The timeline shows the sent events at its end, as local echoes that are already sent. They are still there after a restart.
+  - A limited sync can leave a sent event in a gap. The event then leaves the list with the next sync that has new events, and a pagination brings it back at its place.
+  - The send queue stores the event before it forgets the request, so that the event is always in one of the two. It also does so if the room has no events yet, and for a message that is deleted while it is being sent.
+  - The latest event of a room stays the sent one until the server's version arrives.
+  - `RoomEventCache::events` and `subscribe` don't include the sent events. Use `events_with_sent_events` or `subscribe_with_sent_events`. `find_event` finds both.
+- **In a rebase:** keep `insert_sent_event_from_send_queue` from adding events to the room's linked chunk, which is what upstream does since `40738ae11`.
+- **Drop when:** upstream no longer adds sent events to the room's events before a sync brings them.
+
 ### Fedi's group tips don't count as unread
 
 `c1091987f`

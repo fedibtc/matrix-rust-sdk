@@ -204,14 +204,6 @@ async fn test_send_attachment_from_file() -> TestResult {
         assert_matches!(item.send_state(), Some(EventSendState::Sent{ event_id }) => {
             assert_eq!(event_id, "$media");
         });
-
-        // Since it's sent, it's inserted in the Event Cache, and becomes a
-        // remote event.
-        assert_let_timeout!(Some(VectorDiff::Remove { index: 1 }) = timeline_stream.next());
-        assert_let_timeout!(
-            Some(VectorDiff::Insert { index: 1, value: remote_event }) = timeline_stream.next()
-        );
-        assert_eq!(remote_event.event_id().unwrap(), "$media");
     }
 
     // That's all, folks!
@@ -344,14 +336,6 @@ async fn test_send_attachment_from_bytes() -> TestResult {
         assert_matches!(item.send_state(), Some(EventSendState::Sent{ event_id }) => {
             assert_eq!(event_id, "$media");
         });
-
-        // Since it's sent, it's inserted in the Event Cache, and becomes a
-        // remote event.
-        assert_let_timeout!(Some(VectorDiff::Remove { index: 1 }) = timeline_stream.next());
-        assert_let_timeout!(
-            Some(VectorDiff::Insert { index: 1, value: remote_event }) = timeline_stream.next()
-        );
-        assert_eq!(remote_event.event_id().unwrap(), "$media");
     }
 
     // That's all, folks!
@@ -759,14 +743,6 @@ async fn test_send_gallery_from_bytes() -> TestResult {
         assert_matches!(item.send_state(), Some(EventSendState::Sent{ event_id }) => {
             assert_eq!(event_id, "$media");
         });
-
-        // Since it's sent, it's inserted in the Event Cache, and becomes a
-        // remote event.
-        assert_let_timeout!(Some(VectorDiff::Remove { index: 1 }) = timeline_stream.next());
-        assert_let_timeout!(
-            Some(VectorDiff::Insert { index: 1, value: remote_event }) = timeline_stream.next()
-        );
-        assert_eq!(remote_event.event_id().unwrap(), "$media");
     }
 
     // That's all, folks!
@@ -891,7 +867,7 @@ async fn test_edit_with_attachment() -> TestResult {
         assert_matches!(item.edit_send_state(), Some(EventSendState::NotSentYet { .. }));
     }
 
-    // The edit is sent…
+    // The edit is sent. It stays a local echo until a sync brings it.
     {
         assert_let_timeout!(
             Some(VectorDiff::Set { index: 0, value: item }) = timeline_stream.next()
@@ -900,17 +876,6 @@ async fn test_edit_with_attachment() -> TestResult {
         assert_matches!(item.edit_send_state(), Some(EventSendState::Sent { event_id }) => {
             assert_eq!(event_id, event_id!("$edit"));
         });
-    }
-
-    // …and its remote echo replaces the local one.
-    {
-        assert_let_timeout!(
-            Some(VectorDiff::Set { index: 0, value: item }) = timeline_stream.next()
-        );
-        assert!(item.content().as_message().unwrap().is_edited());
-        assert_eq!(image_uri(&item), "mxc://sdk.rs/new-media");
-        assert_matches!(item.edit_send_state(), None);
-        assert_matches!(item.latest_edit_json(), Some(_));
     }
 
     assert_pending!(timeline_stream);
@@ -952,7 +917,7 @@ async fn test_edit_with_attachment_of_another_kind() -> TestResult {
         .await?;
 
     // The item turns into a file right away, and stays one once the edit is
-    // echoed back.
+    // sent.
     loop {
         assert_let_timeout!(
             Some(VectorDiff::Set { index: 0, value: item }) = timeline_stream.next()
@@ -962,7 +927,7 @@ async fn test_edit_with_attachment_of_another_kind() -> TestResult {
         assert_let!(MessageType::File(file) = msg.msgtype());
         assert_eq!(file.filename(), "manual.pdf");
 
-        if item.edit_send_state().is_none() {
+        if matches!(item.edit_send_state(), Some(EventSendState::Sent { .. })) {
             assert_let!(MediaSource::Plain(uri) = &file.source);
             assert_eq!(uri, mxc_uri!("mxc://sdk.rs/manual"));
             break;
@@ -1020,7 +985,7 @@ async fn test_edit_text_message_with_attachment() -> TestResult {
         .await?;
 
     // The item turns into an image right away, and stays one once the edit is
-    // echoed back.
+    // sent.
     loop {
         assert_let_timeout!(
             Some(VectorDiff::Set { index: 0, value: item }) = timeline_stream.next()
@@ -1032,7 +997,7 @@ async fn test_edit_text_message_with_attachment() -> TestResult {
             ("surprise.jpeg", Some("look at this"))
         );
 
-        if item.edit_send_state().is_none() {
+        if matches!(item.edit_send_state(), Some(EventSendState::Sent { .. })) {
             assert_eq!(image_uri(&item), "mxc://sdk.rs/new-media");
             break;
         }
@@ -1095,15 +1060,12 @@ async fn test_retry_failed_edit_with_attachment() -> TestResult {
 
     assert!(timeline.retry_send(&item_id, SendTarget::Edit).await?);
 
-    // Pending again, sent, then echoed back.
+    // Pending again, then sent.
     assert_let_timeout!(Some(VectorDiff::Set { index: 0, value: item }) = timeline_stream.next());
     assert_matches!(item.edit_send_state(), Some(EventSendState::NotSentYet { .. }));
 
     assert_let_timeout!(Some(VectorDiff::Set { index: 0, value: item }) = timeline_stream.next());
     assert_matches!(item.edit_send_state(), Some(EventSendState::Sent { .. }));
-
-    assert_let_timeout!(Some(VectorDiff::Set { index: 0, value: item }) = timeline_stream.next());
-    assert_matches!(item.edit_send_state(), None);
     assert_eq!(image_uri(&item), "mxc://sdk.rs/new-media");
 
     assert_pending!(timeline_stream);

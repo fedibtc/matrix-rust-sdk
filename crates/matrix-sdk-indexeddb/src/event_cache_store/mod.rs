@@ -513,11 +513,14 @@ impl EventCacheStore for IndexeddbEventCacheStore {
 
             // Clear events for specific room.
             Some(room_id) => {
-                // Delete linked chunks for the room and pinned-events caches.
+                // Delete linked chunks for the room and pinned-events caches,
+                // and for the sent events.
                 {
-                    for linked_chunk_id in
-                        [LinkedChunkId::Room(room_id), LinkedChunkId::PinnedEvents(room_id)]
-                    {
+                    for linked_chunk_id in [
+                        LinkedChunkId::Room(room_id),
+                        LinkedChunkId::PinnedEvents(room_id),
+                        LinkedChunkId::Sent(room_id),
+                    ] {
                         // Remove all the items, gaps and events about the
                         // current `LinkedChunkId`.
                         transaction.delete_chunks_by_linked_chunk_id(linked_chunk_id).await?;

@@ -61,6 +61,7 @@ use super::{
         subscriber::SubscribersHandle,
     },
     OnBatchPersisted, RFindMapOutcome, RoomEventCacheLinkedChunkUpdate, RoomEventCacheUpdateSender,
+    sent_events::SentEvents,
     sort_positions_descending,
 };
 #[cfg(feature = "e2e-encryption")]
@@ -83,6 +84,10 @@ pub struct RoomEventCacheState {
     /// The loaded events for the current room, that is, the in-memory linked
     /// chunk for this room.
     room_linked_chunk: EventLinkedChunk,
+
+    /// The events our user has sent, that aren't in the linked chunk because
+    /// neither a sync nor a pagination has brought them yet.
+    sent_events: SentEvents,
 
     pagination_status: SharedObservable<SharedPaginationStatus>,
 
@@ -184,6 +189,8 @@ impl RoomEventCacheState {
             }
         };
 
+        let sent_events = SentEvents::load(&store_guard, &room_id).await?;
+
         Ok(RoomEventCacheState {
             own_user_id,
             enabled_thread_support,
@@ -193,6 +200,7 @@ impl RoomEventCacheState {
                 linked_chunk,
                 full_linked_chunk_metadata,
             ),
+            sent_events,
             pagination_status,
             update_sender,
             linked_chunk_update_sender,
@@ -207,6 +215,17 @@ impl RoomEventCacheState {
     /// Return a read-only reference to the underlying room linked chunk.
     pub fn room_linked_chunk(&self) -> &EventLinkedChunk {
         &self.room_linked_chunk
+    }
+
+    /// Return the events our user has sent, that neither a sync nor a
+    /// pagination has brought yet.
+    pub fn sent_events(&self) -> impl Iterator<Item = &Event> {
+        self.sent_events.events()
+    }
+
+    /// Return one of the [`Self::sent_events`].
+    pub fn sent_event(&self, event_id: &EventId) -> Option<&Event> {
+        self.sent_events.get(event_id)
     }
 }
 
@@ -354,6 +373,8 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
                 self.room_linked_chunk_mut().reset();
                 self.propagate_changes().await?;
 
+                self.clear_sent_events().await?;
+
                 // Reset the pagination state too: pretend we never waited for
                 // the initial prev-batch token, and indicate that we're not at
                 // the start of the timeline, since we don't know about that
@@ -366,7 +387,11 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
                     .set(SharedPaginationStatus::Idle { hit_timeline_start: false });
             }
 
-            ReloadPreprocessing::None => {}
+            ReloadPreprocessing::None => {
+                let state = &mut *self.state;
+                let event_ids = state.sent_events.reload(&self.store, &state.room_id).await?;
+                state.update_sender.send_removed_sent_events(&state.room_id, event_ids);
+            }
         }
 
         self.shrink_to_last_reloaded_chunk().await?;
@@ -550,8 +575,18 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         &mut self,
         updates: Vec<Update<Event, Gap>>,
     ) -> Result<(), EventCacheError> {
-        let linked_chunk_id = OwnedLinkedChunkId::Room(self.state.room_id.clone());
+        self.send_linked_chunk_updates_to_store(
+            OwnedLinkedChunkId::Room(self.state.room_id.clone()),
+            updates,
+        )
+        .await
+    }
 
+    async fn send_linked_chunk_updates_to_store(
+        &mut self,
+        linked_chunk_id: OwnedLinkedChunkId,
+        updates: Vec<Update<Event, Gap>>,
+    ) -> Result<(), EventCacheError> {
         send_updates_to_store(
             &self.store,
             linked_chunk_id,
@@ -663,6 +698,94 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         Ok((has_new_gap, timeline_event_diffs))
     }
 
+    async fn send_sent_events_updates_to_store(
+        &mut self,
+        updates: Vec<Update<Event, Gap>>,
+    ) -> Result<(), EventCacheError> {
+        self.send_linked_chunk_updates_to_store(
+            OwnedLinkedChunkId::Sent(self.state.room_id.clone()),
+            updates,
+        )
+        .await
+    }
+
+    /// Remember an event our user has sent, until a sync or a pagination brings
+    /// it.
+    ///
+    /// It does nothing if the event is already known. Otherwise, it returns the
+    /// updates of the room linked chunk, which can only change if the event is
+    /// a redaction.
+    #[must_use = "Propagate `VectorDiff` updates via `RoomEventCacheUpdate`"]
+    pub async fn insert_sent_event(
+        &mut self,
+        event: Event,
+    ) -> Result<Option<Vec<VectorDiff<Event>>>, EventCacheError> {
+        let Some(event_id) = event.event_id() else {
+            return Ok(None);
+        };
+
+        if self.state.sent_event(event_id).is_some() {
+            return Ok(None);
+        }
+
+        // A sync may have brought the event before the server has replied to
+        // the request that sent it.
+        let is_in_room = !self
+            .store
+            .filter_duplicated_events(
+                LinkedChunkId::Room(&self.state.room_id),
+                vec![event_id.to_owned()],
+            )
+            .await?
+            .is_empty();
+
+        if is_in_room {
+            return Ok(None);
+        }
+
+        let updates = self.state.sent_events.push(event.clone());
+        self.send_sent_events_updates_to_store(updates).await?;
+
+        self.maybe_apply_new_redaction(&event).await?;
+
+        Ok(Some(self.state.room_linked_chunk.updates_as_vector_diffs()))
+    }
+
+    /// Forget the sent events that a pagination, or a sync, has brought.
+    pub async fn remove_received_sent_events(
+        &mut self,
+        event_ids: &[OwnedEventId],
+    ) -> Result<(), EventCacheError> {
+        let updates = self.state.sent_events.remove_received(event_ids);
+        self.send_sent_events_updates_to_store(updates).await
+    }
+
+    /// Forget the sent events that are in a gap, now that a sync has brought
+    /// new events.
+    ///
+    /// Return their IDs.
+    #[must_use = "Propagate the IDs via `RoomEventCacheUpdate`"]
+    pub async fn remove_skipped_sent_events(
+        &mut self,
+        limited: bool,
+    ) -> Result<Vec<OwnedEventId>, EventCacheError> {
+        let (event_ids, updates) = self.state.sent_events.remove_skipped(limited);
+        self.send_sent_events_updates_to_store(updates).await?;
+
+        Ok(event_ids)
+    }
+
+    /// Forget all the sent events.
+    ///
+    /// Observers are notified.
+    pub async fn clear_sent_events(&mut self) -> Result<(), EventCacheError> {
+        let (event_ids, updates) = self.state.sent_events.clear();
+        self.send_sent_events_updates_to_store(updates).await?;
+        self.state.update_sender.send_removed_sent_events(&self.state.room_id, event_ids);
+
+        Ok(())
+    }
+
     // --------------------------------------------
     //
     // ## Utility methods
@@ -767,6 +890,7 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
                 self.propagate_changes().await?;
             }
             EventLocation::Store => {
+                self.state.sent_events.replace(&event);
                 self.save_events([event]).await?;
             }
         }
@@ -807,9 +931,11 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         ) {
             // It's safe to cast `redacted_event` here:
             //
-            // - either the event was an `AnyTimelineEvent` cast to `AnySyncTimelineEvent`
-            //   when calling .raw(), so it's still one under the hood.
-            // - or it wasn't, and it's a plain `AnySyncTimelineEvent` in this case.
+            // - either the event was an `AnyTimelineEvent` cast to
+            //   `AnySyncTimelineEvent` when calling .raw(), so it's still one
+            //   under the hood.
+            // - or it wasn't, and it's a plain `AnySyncTimelineEvent` in this
+            //   case.
             target_event.replace_raw(redacted_event.cast_unchecked());
 
             self.replace_event_at(location, target_event.clone()).await?;

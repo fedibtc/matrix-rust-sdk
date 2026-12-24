@@ -20,8 +20,8 @@ use matrix_sdk::deserialized_responses::{
     ThreadSummary as SdkThreadSummary, TimelineEvent, TimelineEventKind, UnsignedEventLocation,
 };
 use ruma::{
-    EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedTransactionId, OwnedUserId, UserId,
-    events::AnySyncTimelineEvent, push::Action, serde::Raw,
+    EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedTransactionId, OwnedUserId,
+    TransactionId, UserId, events::AnySyncTimelineEvent, push::Action, serde::Raw,
 };
 use tracing::{debug, instrument, trace, warn};
 
@@ -39,7 +39,9 @@ use super::{
     metadata::EventMeta,
 };
 use crate::timeline::{
-    EmbeddedEvent, Profile, ThreadSummary, TimelineDetails, TimelineUniqueId, VirtualTimelineItem,
+    EmbeddedEvent, Profile, ThreadSummary, TimelineDetails, TimelineEventItemId, TimelineUniqueId,
+    VirtualTimelineItem,
+    algorithms::{rfind_event_by_item_id, rfind_event_item},
     controller::TimelineFocusKind,
     event_handler::{FailedToParseEvent, RemovedItem, TimelineAction},
 };
@@ -1014,6 +1016,111 @@ impl<'a, P: RoomDataProvider> TimelineStateTransaction<'a, P> {
         }
 
         item_removed
+    }
+
+    /// Whether an event is already in the timeline, either as an item or as an
+    /// aggregation.
+    pub(super) fn has_event(&self, id: &TimelineEventItemId) -> bool {
+        match id {
+            TimelineEventItemId::EventId(event_id) => {
+                self.meta.aggregations.is_aggregation_of(id).is_some()
+                    || self.items.get_remote_event_by_event_id(event_id).is_some()
+                    || rfind_event_by_item_id(&self.items, id).is_some()
+            }
+            TimelineEventItemId::TransactionId(txn_id) => {
+                self.meta.aggregations.has_transaction(txn_id)
+                    || rfind_event_item(&self.items, |item| item.transaction_id() == Some(txn_id))
+                        .is_some()
+            }
+        }
+    }
+
+    /// Handle an event our user has sent, that neither a sync nor a pagination
+    /// has brought yet.
+    ///
+    /// It's added as a local echo that has been sent: like every local echo, it
+    /// stays at the end of the timeline, until it's replaced by the remote
+    /// event.
+    pub(super) async fn handle_sent_event(
+        &mut self,
+        event: TimelineEvent,
+        room_data_provider: &P,
+        settings: &TimelineSettings,
+        date_divider_adjuster: &mut DateDividerAdjuster,
+    ) {
+        let raw = event.kind.into_raw();
+        let event = match raw.deserialize() {
+            Ok(event) => event,
+            Err(err) => {
+                warn!("error deserializing a sent event: {err}");
+                return;
+            }
+        };
+
+        let event_id = event.event_id().to_owned();
+
+        if self.has_event(&TimelineEventItemId::EventId(event_id.clone())) {
+            return;
+        }
+
+        let txn_id = event.transaction_id().map_or_else(TransactionId::new, ToOwned::to_owned);
+
+        if self.has_event(&TimelineEventItemId::TransactionId(txn_id.clone())) {
+            // The send queue is about to tell that this local echo is sent.
+            return;
+        }
+
+        let (in_reply_to, thread_root) = self.meta.process_event_relations(
+            &event,
+            &raw,
+            None,
+            &self.items,
+            self.focus.is_thread(),
+        );
+
+        // Like the other local echoes, don't add new items to a pinned-events
+        // timeline or to an event-focused one.
+        let should_add = !matches!(
+            self.focus,
+            TimelineFocusKind::PinnedEvents { .. } | TimelineFocusKind::Event { .. }
+        ) && self.should_add_event_item(
+            room_data_provider,
+            settings,
+            &event,
+            thread_root.as_deref(),
+            TimelineItemPosition::End { origin: RemoteEventOrigin::Cache },
+        );
+
+        let sender = event.sender().to_owned();
+        let ctx = TimelineEventContext {
+            sender_profile: room_data_provider.profile_from_user_id(&sender).await,
+            sender,
+            forwarder: None,
+            forwarder_profile: None,
+            timestamp: event.origin_server_ts(),
+            read_receipts: Default::default(),
+            // An event sent by ourselves is never matched against push rules.
+            is_highlighted: false,
+            flow: Flow::Local { txn_id, send_handle: None, sent_event_id: Some(event_id) },
+            should_add_new_items: should_add,
+        };
+
+        let timeline_actions = TimelineAction::from_event(
+            event,
+            &raw,
+            room_data_provider,
+            None,
+            in_reply_to,
+            thread_root,
+            None,
+        )
+        .await;
+
+        for action in timeline_actions {
+            TimelineEventHandler::new(self, &ctx)
+                .handle_event(date_divider_adjuster, action, None)
+                .await;
+        }
     }
 
     /// Remove one timeline item by its `event_index`.

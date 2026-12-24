@@ -13,6 +13,7 @@
 // limitations under the License.
 
 pub mod pagination;
+mod sent_events;
 mod state;
 mod updates;
 
@@ -146,9 +147,24 @@ impl RoomEventCache {
     /// subscriber. Creating, and especially dropping, a [`Subscriber`] isn't
     /// free, as it triggers side-effects.
     pub async fn subscribe(&self) -> Result<(Vec<Event>, Subscriber<RoomEventCacheUpdate>)> {
+        let (events, _sent_events, subscriber) = self.subscribe_with_sent_events().await?;
+
+        Ok((events, subscriber))
+    }
+
+    /// Like [`RoomEventCache::subscribe`], but also get the events our user has
+    /// sent, that neither a sync nor a pagination has brought yet.
+    ///
+    /// These events aren't part of the first list, because only the server
+    /// knows their position in the room. They are sorted from the oldest to
+    /// the most recent.
+    pub async fn subscribe_with_sent_events(
+        &self,
+    ) -> Result<(Vec<Event>, Vec<Event>, Subscriber<RoomEventCacheUpdate>)> {
         let state = self.inner.state.read().await?;
         let events =
             state.room_linked_chunk().events().map(|(_position, item)| item.clone()).collect();
+        let sent_events = state.sent_events().cloned().collect();
 
         let subscribers_handle = state.subscribers_handle();
 
@@ -161,7 +177,25 @@ impl RoomEventCache {
 
         trace!("added a room event cache subscriber; new count: {}", subscribers_handle.count());
 
-        Ok((events, subscriber))
+        Ok((events, sent_events, subscriber))
+    }
+
+    /// Read all current events, and the events our user has sent.
+    ///
+    /// See [`RoomEventCache::subscribe_with_sent_events`].
+    pub async fn events_with_sent_events(&self) -> Result<(Vec<Event>, Vec<Event>)> {
+        let state = self.inner.state.read().await?;
+
+        Ok((
+            state.room_linked_chunk().events().map(|(_position, item)| item.clone()).collect(),
+            state.sent_events().cloned().collect(),
+        ))
+    }
+
+    /// Get an event our user has sent, if neither a sync nor a pagination has
+    /// brought it yet.
+    pub(crate) async fn sent_event(&self, event_id: &EventId) -> Result<Option<Event>> {
+        Ok(self.inner.state.read().await?.sent_event(event_id).cloned())
     }
 
     /// Return a [`RoomPagination`] type useful for running back-pagination
@@ -299,6 +333,9 @@ impl RoomEventCache {
             .handle_timeline(timeline, MaybeReceiptEventContent::none(), ambiguity_changes, None)
             .await?;
 
+        // No sync will bring the events that are still missing.
+        self.inner.state.write().await?.clear_sent_events().await?;
+
         Ok(())
     }
 
@@ -435,24 +472,27 @@ impl RoomEventCacheInner {
 
     /// Handle a single event from the `SendQueue`.
     ///
-    /// The event is inserted if and only if the cache is not empty.
+    /// The event isn't added to the events of the room: only the server knows
+    /// its position. See [`RoomEventCache::subscribe_with_sent_events`].
     async fn insert_sent_event_from_send_queue(&self, event: Event) -> Result<()> {
-        let state = self.state.write().await?;
+        let mut state = self.state.write().await?;
 
-        // Insert the event if the room is not empty, otherwise it can break the
-        // pagination logic when detecting the start of the timeline because no
-        // gap can be inserted properly: it is impossible to compute a
-        // `prev_batch` token here.
-        if state.room_linked_chunk().events().next().is_some() {
-            return self
-                .handle_timeline_inner(
-                    state,
-                    Timeline { limited: false, prev_batch: None, events: vec![event] },
-                    MaybeReceiptEventContent::none(),
-                    BTreeMap::new(),
-                    None,
-                )
-                .await;
+        let Some(timeline_event_diffs) = state.insert_sent_event(event).await? else {
+            return Ok(());
+        };
+
+        let generic_update = RoomEventCacheGenericUpdate { room_id: self.room_id.clone() };
+
+        if timeline_event_diffs.is_empty() {
+            let _ = self.update_sender.generic_update_sender().send(generic_update);
+        } else {
+            self.update_sender.send(
+                RoomEventCacheUpdate::UpdateTimelineEvents(TimelineVectorDiffs {
+                    diffs: timeline_event_diffs,
+                    origin: EventsOrigin::Sync,
+                }),
+                Some(generic_update),
+            );
         }
 
         Ok(())
@@ -477,8 +517,26 @@ impl RoomEventCacheInner {
 
         trace!("adding new events");
 
+        let limited = timeline.limited;
+        let received_event_ids = timeline
+            .events
+            .iter()
+            .filter_map(|event| event.event_id().map(ToOwned::to_owned))
+            .collect::<Vec<_>>();
+
         let (stored_prev_batch_token, timeline_event_diffs) =
             state.handle_sync(timeline, &read_receipts).await?;
+
+        state.remove_received_sent_events(&received_event_ids).await?;
+
+        // A sync that brings nothing new says nothing about the events that are
+        // still missing.
+        let skipped_event_ids = if received_event_ids.is_empty() || timeline_event_diffs.is_empty()
+        {
+            Vec::new()
+        } else {
+            state.remove_skipped_sent_events(limited).await?
+        };
 
         // Now that all events have been added, we can trigger the
         // `pagination_token_notifier`.
@@ -500,6 +558,8 @@ impl RoomEventCacheInner {
                 Some(RoomEventCacheGenericUpdate { room_id: self.room_id.clone() }),
             );
         }
+
+        self.update_sender.send_removed_sent_events(&self.room_id, skipped_event_ids);
 
         if let Some(read_receipts) = read_receipts.into_inner() {
             self.update_sender
@@ -2798,6 +2858,85 @@ mod timed_tests {
 
         // The only way to test this behaviour is to see that the dirty block in
         // `RoomEventCacheStateLock` is covered by this test.
+    }
+
+    #[async_test]
+    async fn test_sent_events_are_reloaded_when_dirty() {
+        let room_id = room_id!("!raclette:patate.ch");
+        let f = EventFactory::new().room(room_id).sender(user_id!("@ben:saucisse.bzh"));
+        let (event_id_0, event_id_1) = (event_id!("$ev0"), event_id!("$ev1"));
+
+        // The storage shared by the two clients.
+        let event_cache_store = MemoryStore::new();
+
+        let room_event_cache = async |holder: &str| {
+            let client = MockClientBuilder::new(None)
+                .on_builder(|builder| {
+                    builder.store_config(
+                        StoreConfig::new(CrossProcessLockConfig::multi_process(holder))
+                            .event_cache_store(event_cache_store.clone()),
+                    )
+                })
+                .build()
+                .await;
+            client.base_client().get_or_create_room(room_id, RoomState::Joined);
+            let (room_event_cache, drop_handles) =
+                client.event_cache().unwrap().room(room_id).await.unwrap();
+
+            (client, room_event_cache, drop_handles)
+        };
+        let sent_events = async |room_event_cache: &RoomEventCache| {
+            let (_, sent_events) = room_event_cache.events_with_sent_events().await.unwrap();
+
+            sent_events.iter().map(|event| event.event_id().unwrap().to_owned()).collect::<Vec<_>>()
+        };
+
+        let (_client_p0, cache_p0, _drop_handles_p0) = room_event_cache("process #0").await;
+        let (_client_p1, cache_p1, _drop_handles_p1) = room_event_cache("process #1").await;
+
+        // An event sent by one process is known by the other one.
+        cache_p0
+            .insert_sent_event_from_send_queue(f.text_msg("a").event_id(event_id_0).into())
+            .await
+            .unwrap();
+        assert_eq!(sent_events(&cache_p1).await, [event_id_0]);
+
+        cache_p1
+            .insert_sent_event_from_send_queue(f.text_msg("b").event_id(event_id_1).into())
+            .await
+            .unwrap();
+        assert_eq!(sent_events(&cache_p0).await, [event_id_0, event_id_1]);
+
+        // And an event received by one process is forgotten by the other one,
+        // which tells its observers.
+        let (_, mut stream) = cache_p0.subscribe().await.unwrap();
+        cache_p1
+            .inner
+            .state
+            .write()
+            .await
+            .unwrap()
+            .remove_received_sent_events(&[event_id_0.to_owned()])
+            .await
+            .unwrap();
+        assert_eq!(sent_events(&cache_p0).await, [event_id_1]);
+        assert_let_timeout!(
+            Ok(RoomEventCacheUpdate::RemoveSentEvents { event_ids }) = stream.recv()
+        );
+        assert_eq!(event_ids, [event_id_0]);
+
+        // A reload isn't a restart: the event isn't considered as skipped.
+        let removed = cache_p0
+            .inner
+            .state
+            .write()
+            .await
+            .unwrap()
+            .remove_skipped_sent_events(false)
+            .await
+            .unwrap();
+        assert!(removed.is_empty());
+        assert_eq!(sent_events(&cache_p0).await, [event_id_1]);
     }
 
     #[async_test]

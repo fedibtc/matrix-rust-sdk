@@ -115,6 +115,17 @@ impl LatestEvent {
         }
 
         let current_event = self.current_value.get().await;
+
+        if let LatestEventValue::LocalHasBeenSent { event_id, .. } = &current_event
+            && let Ok(Some(sent_event)) = room_event_cache.sent_event(event_id).await
+            && !sent_event.raw().deserialize().is_ok_and(|event| event.is_redacted())
+        {
+            // Neither a sync nor a pagination has brought the event our user
+            // has sent. It isn't part of the events of the room
+            // yet, but it's still the most recent one.
+            return NeedMoreEvents::No;
+        }
+
         let (new_value, need_more_events) =
             Builder::new_remote(room_event_cache, current_event, own_user_id, power_levels).await;
 
@@ -340,7 +351,7 @@ pub(super) type IsLatestEventValueNone = bool;
 
 #[cfg(all(not(target_family = "wasm"), test))]
 mod tests_latest_event {
-    use std::ops::Not;
+    use std::{ops::Not, time::Duration};
 
     use assert_matches::assert_matches;
     use matrix_sdk_base::{
@@ -353,12 +364,12 @@ mod tests_latest_event {
     use matrix_sdk_common::cross_process_lock::CrossProcessLockConfig;
     use matrix_sdk_test::{JoinedRoomBuilder, async_test, event_factory::EventFactory};
     use ruma::{
-        MilliSecondsSinceUnixEpoch, OwnedTransactionId, event_id,
+        EventId, MilliSecondsSinceUnixEpoch, OwnedTransactionId, event_id,
         events::{AnyMessageLikeEventContent, room::message::RoomMessageEventContent},
         owned_event_id, owned_room_id, owned_user_id, room_id, user_id,
     };
     use stream_assert::{assert_next_matches, assert_pending};
-    use tokio::task::yield_now;
+    use tokio::{task::yield_now, time::sleep};
 
     use super::{super::local_room_message, LatestEvent, LatestEventValue, With};
     use crate::{
@@ -732,6 +743,110 @@ mod tests_latest_event {
             latest_event.update_with_event_cache(&room_event_cache, user_id, None).await;
 
             assert_matches!(latest_event.current_value.get().await, LatestEventValue::Remote(_));
+        }
+    }
+
+    #[async_test]
+    async fn test_sent_event_stays_until_it_is_received_or_redacted() {
+        let room_id = owned_room_id!("!r0");
+        let user_id = user_id!("@mnt_io:matrix.org");
+        let event_factory = EventFactory::new().sender(user_id).room(&room_id);
+
+        let event_id_0 = event_id!("$ev0");
+        let event_id_1 = event_id!("$ev1");
+        let event_id_2 = event_id!("$ev2");
+
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room = server.sync_joined_room(&client, &room_id).await;
+        let weak_room = WeakRoom::new(client.downgrade(), room_id.clone());
+
+        let (room_event_cache, _drop_handles) =
+            client.event_cache().unwrap().room(&room_id).await.unwrap();
+        let room_send_queue = client.send_queue().for_room(room);
+
+        let mut latest_event = LatestEvent::new(&weak_room, None);
+
+        for event_id in [event_id_1, event_id_2] {
+            // The send queue sends an event, and the event cache remembers it.
+            let transaction_id = OwnedTransactionId::from(event_id.as_str());
+
+            for update in [
+                RoomSendQueueUpdate::NewLocalEvent(LocalEcho {
+                    transaction_id: transaction_id.clone(),
+                    content: new_local_echo_content(&room_send_queue, &transaction_id, "B"),
+                }),
+                RoomSendQueueUpdate::SentEvent { transaction_id, event_id: event_id.to_owned() },
+            ] {
+                latest_event
+                    .update_with_send_queue(&update, &room_event_cache, user_id, None)
+                    .await;
+            }
+
+            room_event_cache
+                .insert_sent_event_from_send_queue(
+                    event_factory.text_msg("B").event_id(event_id).into(),
+                )
+                .await
+                .unwrap();
+
+            // A sync brings another event, but not this one.
+            server
+                .sync_room(
+                    &client,
+                    JoinedRoomBuilder::new(&room_id).add_timeline_event(
+                        event_factory
+                            .text_msg("A")
+                            .event_id(&EventId::parse(format!("{event_id}-other")).unwrap()),
+                    ),
+                )
+                .await;
+            sleep(Duration::from_millis(300)).await;
+
+            latest_event.update_with_event_cache(&room_event_cache, user_id, None).await;
+
+            assert_matches!(
+                latest_event.current_value.get().await,
+                LatestEventValue::LocalHasBeenSent { event_id: current, .. } => {
+                    assert_eq!(current, event_id);
+                }
+            );
+
+            if event_id == event_id_1 {
+                // Now a sync brings it, followed by another event.
+                server
+                    .sync_room(
+                        &client,
+                        JoinedRoomBuilder::new(&room_id)
+                            .add_timeline_event(event_factory.text_msg("B").event_id(event_id))
+                            .add_timeline_event(event_factory.text_msg("C").event_id(event_id_0)),
+                    )
+                    .await;
+            } else {
+                // Now a sync brings its redaction.
+                server
+                    .sync_room(
+                        &client,
+                        JoinedRoomBuilder::new(&room_id).add_timeline_event(
+                            event_factory.redaction(event_id).event_id(event_id!("$redaction")),
+                        ),
+                    )
+                    .await;
+            }
+            sleep(Duration::from_millis(300)).await;
+
+            latest_event.update_with_event_cache(&room_event_cache, user_id, None).await;
+
+            assert_matches!(
+                latest_event.current_value.get().await,
+                LatestEventValue::Remote(remote) => {
+                    if event_id == event_id_1 {
+                        assert_eq!(remote.event_id(), Some(event_id_0));
+                    } else {
+                        assert_eq!(remote.event_id().unwrap(), "$ev2-other");
+                    }
+                }
+            );
         }
     }
 

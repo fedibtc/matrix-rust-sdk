@@ -75,6 +75,13 @@ pub(super) enum Flow {
 
         /// A handle to manipulate this event.
         send_handle: Option<SendHandle>,
+
+        /// The event identifier as returned by the server, if the event has
+        /// already been sent.
+        ///
+        /// It's the case of an event that was sent before the timeline was
+        /// created, and that no sync has brought yet.
+        sent_event_id: Option<OwnedEventId>,
     },
 
     /// The event has been received from a remote source (sync, pagination,
@@ -98,7 +105,9 @@ impl Flow {
     /// Returns the [`TimelineEventItemId`] associated to this future item.
     pub(crate) fn timeline_item_id(&self) -> TimelineEventItemId {
         match self {
-            Flow::Remote { event_id, .. } => TimelineEventItemId::EventId(event_id.clone()),
+            Flow::Remote { event_id, .. } | Flow::Local { sent_event_id: Some(event_id), .. } => {
+                TimelineEventItemId::EventId(event_id.clone())
+            }
             Flow::Local { txn_id, .. } => TimelineEventItemId::TransactionId(txn_id.clone()),
         }
     }
@@ -730,6 +739,9 @@ impl<'a, 'o> TimelineEventHandler<'a, 'o> {
     fn new_aggregation(&self, kind: AggregationKind) -> Aggregation {
         let own_id = self.ctx.flow.timeline_item_id();
         match &self.ctx.flow {
+            Flow::Local { txn_id, sent_event_id: Some(event_id), .. } => {
+                Aggregation::new_sent(event_id.clone(), txn_id.clone(), kind)
+            }
             Flow::Local { send_handle, .. } => {
                 Aggregation::new_local(own_id, kind, send_handle.clone())
             }
@@ -1035,8 +1047,11 @@ impl<'a, 'o> TimelineEventHandler<'a, 'o> {
         let is_rtc_notification = matches!(content, TimelineItemContent::RtcNotification { .. });
 
         let kind: EventTimelineItemKind = match &self.ctx.flow {
-            Flow::Local { txn_id, send_handle } => LocalEventTimelineItem {
-                send_state: EventSendState::NotSentYet { progress: None },
+            Flow::Local { txn_id, send_handle, sent_event_id } => LocalEventTimelineItem {
+                send_state: match sent_event_id {
+                    Some(event_id) => EventSendState::Sent { event_id: event_id.clone() },
+                    None => EventSendState::NotSentYet { progress: None },
+                },
                 transaction_id: txn_id.to_owned(),
                 send_handle: send_handle.clone(),
             }
@@ -1229,7 +1244,8 @@ impl<'a, 'o> TimelineEventHandler<'a, 'o> {
                 // Try to keep precise insertion semantics here, in this exact
                 // order:
                 //
-                // - _push back_ when the new item is inserted after all items (the assumption
+                // - _push back_ when the new item is inserted after all items
+                //   (the assumption
                 // being that this is the hot path, because most of the time new
                 // events come from the sync),
                 // - _push front_ when the new item is inserted at index 0,

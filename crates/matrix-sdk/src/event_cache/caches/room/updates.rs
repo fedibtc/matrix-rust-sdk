@@ -20,7 +20,8 @@ use matrix_sdk_base::{
     linked_chunk::{self, OwnedLinkedChunkId},
 };
 use ruma::{
-    OwnedEventId, OwnedMxcUri, OwnedRoomId, OwnedUserId, events::receipt::ReceiptEventContent,
+    OwnedEventId, OwnedMxcUri, OwnedRoomId, OwnedUserId, RoomId,
+    events::receipt::ReceiptEventContent,
 };
 use tokio::sync::broadcast::{Receiver, Sender};
 
@@ -66,6 +67,17 @@ pub enum RoomEventCacheUpdate {
     AddReadReceiptEvent {
         /// The event containing the receipts.
         event: ReceiptEventContent,
+    },
+
+    /// Events our user has sent were waiting for a sync to bring them, but it
+    /// has skipped them. They are in a gap now: a pagination will bring them.
+    ///
+    /// See [`RoomEventCache::subscribe_with_sent_events`][0].
+    ///
+    /// [0]: super::RoomEventCache::subscribe_with_sent_events
+    RemoveSentEvents {
+        /// The IDs of these events.
+        event_ids: Vec<OwnedEventId>,
     },
 }
 
@@ -145,6 +157,17 @@ impl RoomEventCacheUpdateSender {
 
         if let Some(generic_update) = generic_update {
             let _ = self.generic_sender.send(generic_update);
+        }
+    }
+
+    /// Send a [`RoomEventCacheUpdate::RemoveSentEvents`], unless `event_ids` is
+    /// empty.
+    pub(super) fn send_removed_sent_events(&self, room_id: &RoomId, event_ids: Vec<OwnedEventId>) {
+        if !event_ids.is_empty() {
+            self.send(
+                RoomEventCacheUpdate::RemoveSentEvents { event_ids },
+                Some(RoomEventCacheGenericUpdate { room_id: room_id.to_owned() }),
+            );
         }
     }
 

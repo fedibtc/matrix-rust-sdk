@@ -137,7 +137,6 @@
 use std::{
     collections::{BTreeMap, HashMap},
     future::IntoFuture,
-    ops::Not,
     str::FromStr as _,
     sync::{
         Arc, OnceLock, RwLock,
@@ -147,8 +146,6 @@ use std::{
 };
 
 use eyeball::SharedObservable;
-#[cfg(feature = "e2e-encryption")]
-use matrix_sdk_base::crypto::{OlmError, SessionRecipientCollectionError};
 #[cfg(feature = "unstable-msc4274")]
 use matrix_sdk_base::store::FinishGalleryItemInfo;
 use matrix_sdk_base::{
@@ -164,6 +161,11 @@ use matrix_sdk_base::{
     },
     task_monitor::BackgroundTaskHandle,
 };
+#[cfg(feature = "e2e-encryption")]
+use matrix_sdk_base::{
+    crypto::{OlmError, SessionRecipientCollectionError},
+    deserialized_responses::DecryptedRoomEvent,
+};
 use matrix_sdk_common::{boxed_into_future, locks::Mutex as SyncMutex};
 use mime::Mime;
 #[cfg(feature = "unstable-msc4354")]
@@ -173,7 +175,8 @@ use ruma::{
     TransactionId,
     api::error::ErrorKind,
     events::{
-        AnyMessageLikeEventContent, Mentions, MessageLikeEventContent as _, TimelineEventType,
+        AnyMessageLikeEventContent, AnySyncTimelineEvent, Mentions, MessageLikeEventContent as _,
+        TimelineEventType,
         reaction::ReactionEventContent,
         relation::Annotation,
         room::{
@@ -183,6 +186,7 @@ use ruma::{
     },
     serde::Raw,
 };
+use serde_json::json;
 use tokio::sync::{Mutex, Notify, OwnedMutexGuard, broadcast, oneshot};
 use tracing::{debug, error, info, instrument, trace, warn};
 
@@ -739,9 +743,13 @@ impl RoomSendQueue {
         &self,
     ) -> Result<(Vec<LocalEcho>, broadcast::Receiver<RoomSendQueueUpdate>), RoomSendQueueError>
     {
+        // Subscribe first: an update that is sent in the meantime must not be
+        // lost, even if it means that it's already included in the local
+        // echoes.
+        let receiver = self.inner.update_sender.subscribe();
         let local_echoes = self.inner.queue.local_echoes(self).await?;
 
-        Ok((local_echoes, self.inner.update_sender.subscribe()))
+        Ok((local_echoes, receiver))
     }
 
     /// A task that must be spawned in the async runtime, running in the
@@ -871,233 +879,77 @@ impl RoomSendQueue {
 
             match Self::handle_request(&room, queued_request, cancel_upload_rx, http_progress).await
             {
-                Ok((Some(parent_key), encryption_info)) => match queue
-                    .mark_as_sent(&txn_id, parent_key.clone())
-                    .await
-                {
-                    Ok(()) => match parent_key {
-                        SentRequestKey::Event { event_id, event, event_type } => {
-                            send_update(
-                                &global_update_sender,
-                                &update_sender,
-                                room_id,
-                                RoomSendQueueUpdate::SentEvent {
-                                    transaction_id: txn_id,
-                                    event_id: event_id.clone(),
-                                },
-                            );
+                Ok((Some(parent_key), encryption_info)) => {
+                    // The event has been sent to the server and the server has
+                    // received it. Yepee! Now, we usually wait on the server to
+                    // give us back the event via the sync.
+                    //
+                    // Problem: sometimes the network lags, can be down, or the
+                    // server may be slow; well, anything can happen.
+                    //
+                    // It results in a weird situation where the user sees its
+                    // event being sent, then disappears before it's received
+                    // again from the server, if the timeline is created again.
+                    //
+                    // To avoid this situation, the Event Cache remembers the
+                    // sent events until a sync, or a pagination, brings them.
+                    // It's done before the request is forgotten, so that the
+                    // event is always known by one of the two.
+                    Self::insert_sent_event_in_event_cache(
+                        &room,
+                        &txn_id,
+                        &parent_key,
+                        encryption_info,
+                    )
+                    .await;
 
-                            // The event has been sent to the server and the
-                            // server has received it. Yepee! Now, we usually
-                            // wait on the server to give us back the event via
-                            // the sync.
-                            //
-                            // Problem: sometimes the network lags, can be down,
-                            // or the server may be slow; well, anything can
-                            // happen.
-                            //
-                            // It results in a weird situation where the user
-                            // sees its event being sent, then disappears before
-                            // it's received again from the server.
-                            //
-                            // To avoid this situation, we eagerly save the
-                            // event in the Event Cache. It's similar to what
-                            // would happen if the event was echoed back from
-                            // the server via the sync, but we avoid any network
-                            // issues. The Event Cache is smart enough to
-                            // deduplicate events based on the event ID, so it's
-                            // safe to do that.
-                            //
-                            // If this little feature fails, it MUST NOT stop
-                            // the Send Queue. Any errors are logged, but the
-                            // Send Queue will continue as if everything
-                            // happened successfully. This feature is not
-                            // considered “crucial”.
-                            if let Some(event_cache) = room.client().event_cache()
-                                && let Ok((room_event_cache, _drop_handles)) =
-                                    event_cache.room(room.room_id()).await
-                            {
-                                let timeline_event = match Raw::from_json_string(
-                                    // Create a compact string: remove all useless spaces.
-                                    format!(
-                                        "{{\
-                                            \"event_id\":\"{event_id}\",\
-                                            \"origin_server_ts\":{ts},\
-                                            \"sender\":\"{sender}\",\
-                                            \"type\":\"{type}\",\
-                                            \"content\":{content}\
-                                        }}",
-                                        event_id = event_id,
-                                        ts = MilliSecondsSinceUnixEpoch::now().get(),
-                                        sender = room.client().user_id().expect("Client must be logged-in"),
-                                        type = event_type,
-                                        content = event.into_json(),
-                                    ),
-                                ) {
-                                    Ok(event) => match encryption_info {
-                                        #[cfg(feature = "e2e-encryption")]
-                                        Some(encryption_info) => {
-                                            use matrix_sdk_base::deserialized_responses::DecryptedRoomEvent;
-                                            let decrypted_event = DecryptedRoomEvent {
-                                                event: event.cast_unchecked(),
-                                                encryption_info: Arc::new(encryption_info),
-                                                unsigned_encryption_info: None,
-                                            };
-                                            Some(TimelineEvent::from_decrypted(
-                                                decrypted_event,
-                                                None,
-                                            ))
-                                        }
-                                        _ => Some(TimelineEvent::from_plaintext(event)),
+                    match queue.mark_as_sent(&txn_id, parent_key.clone()).await {
+                        Ok(()) => match parent_key {
+                            SentRequestKey::Event { event_id, .. }
+                            | SentRequestKey::Redaction { event_id, .. } => {
+                                send_update(
+                                    &global_update_sender,
+                                    &update_sender,
+                                    room_id,
+                                    RoomSendQueueUpdate::SentEvent {
+                                        transaction_id: txn_id,
+                                        event_id,
                                     },
-                                    Err(err) => {
-                                        error!(
-                                            ?err,
-                                            "Failed to build the (sync) event before the saving in the Event Cache"
-                                        );
-                                        None
-                                    }
-                                };
-
-                                // In case of an error, just log the error but
-                                // don't stop the Send Queue. This feature is
-                                // not crucial.
-                                if let Some(timeline_event) = timeline_event
-                                    && let Err(err) = room_event_cache
-                                        .insert_sent_event_from_send_queue(timeline_event)
-                                        .await
-                                {
-                                    error!(
-                                        ?err,
-                                        "Failed to save the sent event in the Event Cache"
-                                    );
-                                }
-                            } else {
-                                info!(
-                                    "Cannot insert the sent event in the Event Cache because \
-                                    either the room no longer exists, or the Room Event Cache cannot be retrieved"
                                 );
                             }
-                        }
 
-                        SentRequestKey::Media(sent_media_info) => {
-                            // Generate some final progress information, even if
-                            // incremental progress wasn't requested.
-                            let index =
-                                media_upload_progress_info.as_ref().map_or(0, |info| info.index);
-                            let progress = media_upload_progress_info
-                                .as_ref()
-                                .map(|info| {
-                                    AbstractProgress { current: info.bytes, total: info.bytes }
-                                        + info.offsets
-                                })
-                                .unwrap_or(AbstractProgress { current: 1, total: 1 });
+                            SentRequestKey::Media(sent_media_info) => {
+                                // Generate some final progress information,
+                                // even
+                                // if incremental progress wasn't requested.
+                                let index = media_upload_progress_info
+                                    .as_ref()
+                                    .map_or(0, |info| info.index);
+                                let progress = media_upload_progress_info
+                                    .as_ref()
+                                    .map(|info| {
+                                        AbstractProgress { current: info.bytes, total: info.bytes }
+                                            + info.offsets
+                                    })
+                                    .unwrap_or(AbstractProgress { current: 1, total: 1 });
 
-                            // Purposefully don't use `send_update` here,
-                            // because we don't want to notify the global
-                            // listeners about an upload progress update.
-                            let _ = update_sender.send(RoomSendQueueUpdate::MediaUpload {
-                                related_to: related_txn_id.as_ref().unwrap_or(&txn_id).clone(),
-                                file: Some(sent_media_info.file),
-                                index,
-                                progress,
-                            });
-                        }
-
-                        SentRequestKey::Redaction { event_id, redacts, reason } => {
-                            send_update(
-                                &global_update_sender,
-                                &update_sender,
-                                room_id,
-                                RoomSendQueueUpdate::SentEvent {
-                                    transaction_id: txn_id,
-                                    event_id: event_id.clone(),
-                                },
-                            );
-
-                            // The redaction event has been sent to the server
-                            // and the server has received it. It's safe to
-                            // cache the event now to avoid any inconsistencies
-                            // until the server sends down the remote echo via
-                            // the sync.
-                            if let Some(event_cache) = room.client().event_cache()
-                                && let Ok((room_event_cache, _drop_handles)) =
-                                    event_cache.room(room.room_id()).await
-                            {
-                                let content_field_redacts = room.version().is_some_and(|id| {
-                                    id.rules()
-                                        .is_some_and(|rules| rules.redaction.content_field_redacts)
+                                // Purposefully don't use `send_update` here,
+                                // because we don't want to notify the global
+                                // listeners about an upload progress update.
+                                let _ = update_sender.send(RoomSendQueueUpdate::MediaUpload {
+                                    related_to: related_txn_id.as_ref().unwrap_or(&txn_id).clone(),
+                                    file: Some(sent_media_info.file),
+                                    index,
+                                    progress,
                                 });
-                                let redacts = if content_field_redacts.not() {
-                                    format!("\"redacts\":\"{redacts}\",")
-                                } else {
-                                    "".to_owned()
-                                };
-                                let reason = reason.map_or_else(
-                                    || "".to_owned(),
-                                    |r| format!("\"reason\": \"{r}\""),
-                                );
-                                let content = if content_field_redacts {
-                                    format!("\"redacts\":\"{redacts}\",{reason}")
-                                } else {
-                                    reason
-                                };
-
-                                let timeline_event = match Raw::from_json_string(
-                                    // Create a compact string: remove all useless spaces.
-                                    format!(
-                                        "{{\
-                                            {redacts}\
-                                            \"event_id\":\"{event_id}\",\
-                                            \"origin_server_ts\":{ts},\
-                                            \"sender\":\"{sender}\",\
-                                            \"type\":\"{type}\",\
-                                            \"content\":{{{content}}}\
-                                        }}",
-                                        redacts = redacts,
-                                        event_id = event_id,
-                                        ts = MilliSecondsSinceUnixEpoch::now().get(),
-                                        sender = room.client().user_id().expect("Client must be logged-in"),
-                                        type = TimelineEventType::RoomRedaction,
-                                        content = content
-                                    ),
-                                ) {
-                                    Ok(event) => Some(TimelineEvent::from_plaintext(event)),
-                                    Err(err) => {
-                                        error!(
-                                            ?err,
-                                            "Failed to build the (sync) redaction event before the saving in the Event Cache"
-                                        );
-                                        None
-                                    }
-                                };
-
-                                // In case of an error, just log the error but
-                                // don't stop the Send Queue. This feature is
-                                // not crucial.
-                                if let Some(timeline_event) = timeline_event
-                                    && let Err(err) = room_event_cache
-                                        .insert_sent_event_from_send_queue(timeline_event)
-                                        .await
-                                {
-                                    error!(
-                                        ?err,
-                                        "Failed to save the sent redaction event in the Event Cache"
-                                    );
-                                }
-                            } else {
-                                info!(
-                                    "Cannot insert the sent redaction event in the Event Cache because \
-                                    either the room no longer exists, or the Room Event Cache cannot be retrieved"
-                                );
                             }
-                        }
-                    },
+                        },
 
-                    Err(err) => {
-                        warn!("unable to mark queued request as sent: {err}");
+                        Err(err) => {
+                            warn!("unable to mark queued request as sent: {err}");
+                        }
                     }
-                },
+                }
 
                 Ok((None, _)) => {
                     debug!("Request has been aborted while running, continuing.");
@@ -1219,6 +1071,100 @@ impl RoomSendQueue {
         }
 
         info!("exited sending task");
+    }
+
+    /// Let the event cache remember an event that the server has accepted,
+    /// until a sync or a pagination brings it.
+    ///
+    /// Any error is logged, and doesn't stop the send queue: this feature isn't
+    /// considered “crucial”.
+    async fn insert_sent_event_in_event_cache(
+        room: &Room,
+        transaction_id: &TransactionId,
+        sent_request: &SentRequestKey,
+        encryption_info: Option<EncryptionInfo>,
+    ) {
+        let (event_id, event_type, content, redacts) = match sent_request {
+            SentRequestKey::Event { event_id, event, event_type } => {
+                (event_id, event_type.clone(), json!(event), None)
+            }
+
+            SentRequestKey::Redaction { event_id, redacts, reason } => {
+                let mut content = json!({});
+
+                if let Some(reason) = reason {
+                    content["reason"] = json!(reason);
+                }
+
+                let content_field_redacts = room
+                    .version()
+                    .and_then(|id| id.rules())
+                    .is_some_and(|rules| rules.redaction.content_field_redacts);
+
+                let redacts = if content_field_redacts {
+                    content["redacts"] = json!(redacts);
+                    None
+                } else {
+                    Some(redacts)
+                };
+
+                (event_id, TimelineEventType::RoomRedaction.to_string(), content, redacts)
+            }
+
+            SentRequestKey::Media(_) => return,
+        };
+
+        let client = room.client();
+
+        let Some(event_cache) = client.event_cache() else {
+            info!("Cannot remember the sent event: the event cache is disabled");
+            return;
+        };
+
+        let mut event = json!({
+            "event_id": event_id,
+            "origin_server_ts": MilliSecondsSinceUnixEpoch::now(),
+            "sender": room.own_user_id(),
+            "type": event_type,
+            "content": content,
+            "unsigned": { "transaction_id": transaction_id },
+        });
+
+        if let Some(redacts) = redacts {
+            event["redacts"] = json!(redacts);
+        }
+
+        let event = match Raw::new(&event) {
+            Ok(event) => event.cast_unchecked::<AnySyncTimelineEvent>(),
+            Err(err) => {
+                error!(?err, "Failed to build the sent event for the event cache");
+                return;
+            }
+        };
+
+        let event = match encryption_info {
+            #[cfg(feature = "e2e-encryption")]
+            Some(encryption_info) => TimelineEvent::from_decrypted(
+                DecryptedRoomEvent {
+                    event: event.cast_unchecked(),
+                    encryption_info: Arc::new(encryption_info),
+                    unsigned_encryption_info: None,
+                },
+                None,
+            ),
+            _ => TimelineEvent::from_plaintext(event),
+        };
+
+        let result = match event_cache.room(room.room_id()).await {
+            Ok((room_event_cache, _drop_handles)) => {
+                room_event_cache.insert_sent_event_from_send_queue(event).await
+            }
+            Err(err) => Err(err),
+        };
+
+        if let Err(err) = result {
+            error!(?err, "Failed to remember the sent event in the event cache");
+        }
     }
 
     /// Handles a single request and returns the [`SentRequestKey`] on success
@@ -2644,7 +2590,8 @@ impl QueueStorage {
             DependentQueuedRequestKind::RedactEvent
             | DependentQueuedRequestKind::RedactEventWithReason { .. } => {
                 if parent_key.is_some() {
-                    // The parent event has been sent; `apply_dependent_requests`
+                    // The parent event has been sent;
+                    // `apply_dependent_requests`
                     // sends the redaction once it has released the store lock.
                     return Ok(false);
                 }
@@ -2869,11 +2816,26 @@ impl QueueStorage {
             return;
         };
 
-        if let Err(err) =
-            room.redact(&event_id, reason.as_deref(), Some(own_transaction_id.clone().into())).await
-        {
-            warn!("error when sending a redact for {event_id}: {err}");
-            return;
+        let transaction_id = OwnedTransactionId::from(own_transaction_id.clone());
+
+        match room.redact(&event_id, reason.as_deref(), Some(transaction_id.clone())).await {
+            Ok(response) => {
+                RoomSendQueue::insert_sent_event_in_event_cache(
+                    &room,
+                    &transaction_id,
+                    &SentRequestKey::Redaction {
+                        event_id: response.event_id,
+                        redacts: event_id.clone(),
+                        reason,
+                    },
+                    None,
+                )
+                .await;
+            }
+            Err(err) => {
+                warn!("error when sending a redact for {event_id}: {err}");
+                return;
+            }
         }
 
         let guard = self.store.lock().await;

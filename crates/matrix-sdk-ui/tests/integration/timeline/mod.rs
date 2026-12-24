@@ -64,6 +64,7 @@ mod read_receipts;
 mod redecryption;
 mod replies;
 mod send_controls;
+mod sent_events;
 mod subscribe;
 mod thread;
 
@@ -467,18 +468,13 @@ async fn test_redact_message() {
     assert!(item.as_event().unwrap().content().is_redacted());
 
     assert_let_timeout!(Some(timeline_updates) = timeline_stream.next());
-    assert_eq!(timeline_updates.len(), 2);
+    assert_eq!(timeline_updates.len(), 1);
 
-    // The redaction was sent, then its remote echo arrived.
+    // The redaction was sent. It stays a local echo until a sync brings it.
     assert_let!(VectorDiff::Set { index: 1, value: item } = &timeline_updates[0]);
     let item = item.as_event().unwrap();
     assert!(item.content().is_redacted());
     assert_matches!(item.redaction_send_state(), Some(EventSendState::Sent { .. }));
-
-    assert_let!(VectorDiff::Set { index: 1, value: item } = &timeline_updates[1]);
-    let item = item.as_event().unwrap();
-    assert!(item.content().is_redacted());
-    assert_matches!(item.redaction_send_state(), None);
 
     // Redacting a local event works.
     timeline

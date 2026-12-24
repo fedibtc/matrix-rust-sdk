@@ -17,6 +17,7 @@
 use std::collections::BTreeSet;
 
 use eyeball::Subscriber as EyeballSubscriber;
+use eyeball_im::VectorDiff;
 use matrix_sdk::{
     event_cache::{
         EventFocusThreadMode, EventFocusedCache, EventsOrigin, PinnedEventsCache, RoomEventCache,
@@ -232,20 +233,30 @@ pub(in crate::timeline) async fn room_event_cache_updates_task(
                 // The updates might have lagged, but the room event cache might
                 // have events, so retrieve them and add them back again to the
                 // timeline, after clearing it.
-                let initial_events = match room_event_cache.events().await {
-                    Ok(initial_events) => initial_events,
-                    Err(err) => {
-                        error!(
-                            ?err,
-                            "Failed to replace the initial remote events in the event cache"
-                        );
-                        break;
-                    }
-                };
+                let (initial_events, sent_events) =
+                    match room_event_cache.events_with_sent_events().await {
+                        Ok(events) => events,
+                        Err(err) => {
+                            error!(
+                                ?err,
+                                "Failed to replace the initial remote events in the event cache"
+                            );
+                            break;
+                        }
+                    };
 
                 timeline_controller
                     .replace_with_initial_remote_events(initial_events, RemoteEventOrigin::Cache)
                     .await;
+
+                let sent_event_ids = sent_events
+                    .iter()
+                    .filter_map(|event| event.event_id().map(ToOwned::to_owned))
+                    .collect::<BTreeSet<_>>();
+                timeline_controller
+                    .remove_sent_events(|event_id| !sent_event_ids.contains(event_id))
+                    .await;
+                timeline_controller.handle_sent_events(sent_events).await;
 
                 continue;
             }
@@ -266,6 +277,7 @@ pub(in crate::timeline) async fn room_event_cache_updates_task(
                 };
 
                 let has_diffs = !diffs.is_empty();
+                let has_clear = diffs.iter().any(|diff| matches!(diff, VectorDiff::Clear));
 
                 if matches!(timeline_focus, TimelineFocus::Live { .. }) {
                     timeline_controller.handle_remote_events_with_diffs(diffs, origin).await;
@@ -273,6 +285,17 @@ pub(in crate::timeline) async fn room_event_cache_updates_task(
                     // Only handle the remote aggregation for an event-focused
                     // timeline.
                     timeline_controller.handle_remote_aggregations(diffs, origin).await;
+                }
+
+                if has_clear {
+                    // The timeline has forgotten the aggregations, including
+                    // the ones our user has sent.
+                    match room_event_cache.events_with_sent_events().await {
+                        Ok((_, sent_events)) => {
+                            timeline_controller.handle_sent_events(sent_events).await;
+                        }
+                        Err(err) => error!(?err, "Failed to get the sent events"),
+                    }
                 }
 
                 if has_diffs && matches!(origin, RemoteEventOrigin::Cache) {
@@ -284,6 +307,13 @@ pub(in crate::timeline) async fn room_event_cache_updates_task(
                 if matches!(timeline_focus, TimelineFocus::Live { .. }) {
                     timeline_controller.handle_thread_summary(thread_root, thread_summary).await;
                 }
+            }
+
+            RoomEventCacheUpdate::RemoveSentEvents { event_ids } => {
+                trace!("Some sent events are in a gap");
+                timeline_controller
+                    .remove_sent_events(|event_id| event_ids.iter().any(|id| id == event_id))
+                    .await;
             }
 
             RoomEventCacheUpdate::AddReadReceiptEvent { event } => {

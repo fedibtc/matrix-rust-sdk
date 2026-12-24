@@ -1237,8 +1237,8 @@ async fn test_edit() {
         .mount()
         .await;
 
-    // The /event endpoint is used to retrieve the original event, during
-    // creation of the edit event.
+    // The /event endpoint isn't needed to retrieve the original event, during
+    // creation of the edit event: the event cache remembers it.
     mock.mock_room_event()
         .room(room_id)
         .ok(EventFactory::new()
@@ -1246,7 +1246,7 @@ async fn test_edit() {
             .sender(client.user_id().unwrap())
             .room(room_id)
             .into_event())
-        .expect(1)
+        .expect(0)
         .named("room_event")
         .mount()
         .await;
@@ -1351,15 +1351,15 @@ async fn test_edit_with_poll_start() {
         .mount()
         .await;
 
-    // The /event endpoint is used to retrieve the original event, during
-    // creation of the edit event.
+    // The /event endpoint isn't needed to retrieve the original event, during
+    // creation of the edit event: the event cache remembers it.
     mock.mock_room_event()
         .ok(EventFactory::new()
             .poll_start("poll_start", "question", vec!["Answer A"])
             .sender(client.user_id().unwrap())
             .room(room_id)
             .into_event())
-        .expect(1)
+        .expect(0)
         .named("get_event")
         .mount()
         .await;
@@ -2484,8 +2484,6 @@ async fn test_redaction() {
     let client = server.client_builder().build().await;
 
     let room_id = room_id!("!a:b.c");
-    // Create a non-empty room, so that the Event Cache is not empty, and we can
-    // see the Send Queue injecting events in the Event Cache.
     let room = server
         .sync_room(
             &client,
@@ -2499,7 +2497,7 @@ async fn test_redaction() {
 
     let (room_event_cache, _drop_handles) =
         client.event_cache().unwrap().room(room_id).await.unwrap();
-    let (events, mut stream) = room_event_cache.subscribe().await.unwrap();
+    let events = room_event_cache.events().await.unwrap();
 
     let queue = room.send_queue();
     let mut global_watch = client.send_queue().subscribe();
@@ -2535,12 +2533,12 @@ async fn test_redaction() {
 
     // ----------------------
     //
-    // Observe the event getting added to the cache.
-    assert_let_timeout!(Ok(RoomEventCacheUpdate::UpdateTimelineEvents(up)) = stream.recv());
-    assert_eq!(up.diffs.len(), 1);
-    assert_let!(VectorDiff::Append { values } = &up.diffs[0]);
-    assert_eq!(values.len(), 1);
-    assert_eq!(values[0].event_id().unwrap(), msg_event_id);
+    // The cache remembers the event, but it isn't in the room until a sync
+    // brings it.
+    let (events, sent_events) = room_event_cache.events_with_sent_events().await.unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(sent_events.len(), 1);
+    assert_eq!(sent_events[0].event_id().unwrap(), msg_event_id);
 
     // ----------------------
     //
@@ -2566,18 +2564,16 @@ async fn test_redaction() {
 
     // ----------------------
     //
-    // Observe the redaction getting applied in the cache.
-    assert_let_timeout!(Ok(RoomEventCacheUpdate::UpdateTimelineEvents(up)) = stream.recv());
-    assert_eq!(up.diffs.len(), 2);
-    // The redaction event itself is added.
-    assert_let!(VectorDiff::Append { values } = &up.diffs[0]);
-    assert_eq!(values.len(), 1);
-    assert_eq!(values[0].event_id().unwrap(), redaction_event_id);
+    // The redaction is applied in the cache.
+    let (events, sent_events) = room_event_cache.events_with_sent_events().await.unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(sent_events.len(), 2);
     // The target event is now redacted.
-    assert_let!(VectorDiff::Set { index: 1, value: redacted_event } = &up.diffs[1]);
-    let ev = redacted_event.raw().deserialize().unwrap();
+    let ev = sent_events[0].raw().deserialize().unwrap();
     assert_let!(AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomMessage(ev)) = ev);
     assert_matches!(ev.as_original(), None);
+    // The cache remembers the redaction event itself too.
+    assert_eq!(sent_events[1].event_id().unwrap(), redaction_event_id);
 
     // That's all, folks!
     assert!(watch.is_empty());
@@ -4626,8 +4622,8 @@ async fn test_update_caption_while_sending_media_event() {
         .mount()
         .await;
 
-    // The /event endpoint is used to retrieve the original event, during
-    // creation of the edit event.
+    // The /event endpoint isn't needed to retrieve the original event, during
+    // creation of the edit event: the event cache remembers it.
     mock.mock_room_event()
         .room(room_id)
         .ok(EventFactory::new()
@@ -4635,7 +4631,7 @@ async fn test_update_caption_while_sending_media_event() {
             .sender(client.user_id().unwrap())
             .room(room_id)
             .into_event())
-        .expect(1)
+        .expect(0)
         .named("room_event")
         .mount()
         .await;
@@ -4846,10 +4842,7 @@ async fn test_sending_event_still_saves_sync_gap() {
 
     server.mock_room_state_encryption().plain().mount().await;
 
-    // The room receives one event from the sync. This is mandatory, otherwise
-    // the event will not be inserted in the Event Cache by the Send Queue
-    // (because the Event Cache is empty, see the documentation of
-    // `RoomEventCacheInner::test_sending_event_still_saves_sync_gap`).
+    // The room receives one event from the sync.
     server
         .mock_sync()
         .ok_and_run(&client, |builder| {
@@ -4878,14 +4871,17 @@ async fn test_sending_event_still_saves_sync_gap() {
     server.mock_room_send().ok(event_id!("$msg_now")).mock_once().mount().await;
 
     let send_queue = room.send_queue();
+    let (_, mut watch) = send_queue.subscribe().await.unwrap();
 
     // Wait for the send queue to send the message, and save it in the cache.
     send_queue.send(content.into()).await.unwrap();
-    assert_let_timeout!(Ok(RoomEventCacheUpdate::UpdateTimelineEvents(up)) = stream.recv());
-    assert_eq!(up.diffs.len(), 1);
-    assert_let!(VectorDiff::Append { values } = &up.diffs[0]);
-    assert_eq!(values.len(), 1);
-    assert_eq!(values[0].event_id().unwrap(), "$msg_now");
+    assert_let_timeout!(Ok(RoomSendQueueUpdate::NewLocalEvent(_)) = watch.recv());
+    assert_let_timeout!(Ok(RoomSendQueueUpdate::SentEvent { .. }) = watch.recv());
+
+    let (events, sent_events) = room_event_cache.events_with_sent_events().await.unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(sent_events.len(), 1);
+    assert_eq!(sent_events[0].event_id().unwrap(), "$msg_now");
 
     // Now, assume that a /sync response comes with only this message as part of
     // the response, and with a previous gap.
@@ -4931,6 +4927,10 @@ async fn test_sending_event_still_saves_sync_gap() {
     assert_eq!(event.event_id().unwrap(), "$past_msg");
 
     assert!(stream.is_empty());
+
+    // The sync has brought the sent message.
+    let (_, sent_events) = room_event_cache.events_with_sent_events().await.unwrap();
+    assert!(sent_events.is_empty());
 }
 
 #[async_test]
