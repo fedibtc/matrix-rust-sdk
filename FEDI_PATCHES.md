@@ -1,0 +1,229 @@
+# Fedi's patches
+
+This fork is upstream [matrix-rust-sdk](https://github.com/matrix-org/matrix-rust-sdk) plus the patches below. The Fedi app is built from it.
+
+- **Based on:** upstream commit `56bc59112` (20 October 2026).
+- **To list the patches:** `git log --no-merges 56bc59112..HEAD`
+- **Rule:** every new patch adds its entry to this file in the same change. When a rebase drops or replaces a patch, update its entry and the base commit above.
+
+Each entry says why Fedi needs the patch, what it changes, and when it can be dropped. Where the commit gave no reason, the entry says that the reason was worked out later from the code. "Upstream" in "Drop when" means upstream `main` at `cfcc75424` (22 December 2026).
+
+## Can be dropped when the base moves
+
+| Patch | Why |
+| --- | --- |
+| [Latest event in stored chunks](#latest-event-in-stored-chunks) | Picked from upstream |
+| [Calls whose focus has only an SFU URL](#calls-whose-focus-has-only-an-sfu-url) | Upstream supports this now |
+| [Timeline updates in the wrong order](#timeline-updates-in-the-wrong-order) | Upstream fixed the same problem |
+| [Older unicode-normalization](#older-unicode-normalization) | Fedi's dependencies no longer need it |
+
+## Dependencies
+
+### Older unicode-normalization
+
+`0882d9c6a`
+
+- **Why:** upstream asks for 0.1.25 or later. `bip39` 2.1.0, which Fedi used when the patch was written, requires exactly 0.1.22, so Cargo could not resolve both. The commit gives no reason; this one was worked out later from the code.
+- **Change:** accepts any 0.1 version.
+- **Drop when:** now. `bip39` 2.2 lifted the limit, and Fedi uses 2.2.
+
+### Older wasm-bindgen and rusqlite
+
+`ca1d2c90e`
+
+- **Why:** Fedi pins `wasm-bindgen` to the version of its CLI (0.2.114), and `js-sys`, `web-sys` and `wasm-bindgen-test` are released in lockstep with it. Fedi also uses arti, through `fedimint-connectors`, which needs `rusqlite` 0.37. Only one version of `rusqlite` can link sqlite3.
+- **Change:** lowers the minimum versions of the wasm-bindgen crates, and moves `rusqlite` from 0.40 to 0.37. The `fallible_uint` and `cache` features are removed from the `rusqlite` dependency.
+- **Drop when:** for wasm-bindgen, Fedi's CLI is at least the version upstream asks for. For `rusqlite`, arti uses the same version as upstream.
+
+### Ruma fork
+
+`458d69c6f`, then moved to newer revisions by `fae2066f5` and `517d68a5f`
+
+- **Why:** Fedi needs changes to Ruma that upstream Ruma does not have.
+- **Change:** takes Ruma from [fedibtc/ruma](https://github.com/fedibtc/ruma) instead of upstream. The fork adds:
+  - **Serde derives on request and response types** (`be8a8a908`). Fedi's bridge passes some Ruma responses, such as user profiles and media previews, to the app as JSON. The commit gives no reason; this one was worked out later from the code.
+  - **Uploads without a copy** (`ebfcecea1`). See [Less memory for uploads](#less-memory-for-uploads).
+  - **`m.room.retention`** (`9a7bbcfc3`). See [Message retention](#message-retention).
+  - **LiveKit focus changes**, picked from upstream Ruma. See [Calls whose focus has only an SFU URL](#calls-whose-focus-has-only-an-sfu-url).
+- **Drop when:** the first three are in upstream Ruma or no longer needed. For the serde derives, it is enough that Fedi's bridge uses its own types.
+
+## Media
+
+### Less memory for uploads
+
+`a93d54fe4`, `5411e81a4`, `24ebe578f`
+
+- **Why:** sending an attachment held several copies of the file in memory, which adds up for large files.
+- **Change:**
+  - `a93d54fe4` passes the data to Ruma as `Bytes`, so that it can be shared instead of copied. It needs the Ruma fork.
+  - `5411e81a4` adds `encrypt_attachment_in_place`, which overwrites the file data with the encrypted data instead of filling a second buffer. `Client::upload_encrypted_file` now takes a `Vec<u8>` instead of a reader.
+  - `24ebe578f` copies the data in `send_attachment` only if it will be stored in the cache.
+- **Drop when:** Ruma takes `Bytes` for uploads and upstream encrypts without a second buffer. Upstream does neither yet.
+
+## Web build
+
+### Errors are Send and Sync on wasm
+
+`d56b6c850`
+
+- **Why:** on wasm, upstream's `Error::UnknownError` and `CrossProcessLockError::TryLock` hold errors that are not `Send + Sync`. The SDK's error type then isn't either, and `?` cannot turn it into an `anyhow::Error`. Fedi does that in code it shares between the phone and web apps. The commit gives no reason; this one was worked out later from the code.
+- **Change:** requires `Send + Sync` on every platform, and removes the separate wasm variants.
+- **Drop when:** upstream requires `Send + Sync` on wasm too.
+
+### Invite state of a joined room in IndexedDB
+
+`d9d3a9105`
+
+- **Why:** on an encrypted store, the state of an invite was not deleted when the room was joined, because the key to delete was computed for the wrong table. The store returns invite state first, so a joined room kept reporting what its invite said, for example an `m.room.create` without `origin_server_ts`.
+- **Change:** deletes with the right key. It also drops all invite state and members of a room that is no longer invited or knocked, as the SQLite store does. This repairs stores that already have the problem.
+- **Drop when:** upstream fixes the IndexedDB store. It still has the bug.
+
+## Login and session
+
+### Log in again when the session expires
+
+`33f1f55b2`
+
+- **Why:** upstream can only refresh an expired session with a refresh token. If there is none, or the server rejects it, the session is lost. Fedi derives the Matrix password deterministically, so it can log in again in the background.
+- **Change:** adds `MatrixAuth::set_session_reauth_callback`. When the refresh is not possible, the SDK asks the callback for a login request, logs in with the same device ID, replaces the tokens and retries the request that failed. It refuses a response for another user or device.
+- **Drop when:** upstream has a way to log in again without losing the device.
+
+### Read the stored device before login
+
+`1d8676c45`
+
+- **Why:** the SDK stores the device keys before Fedi can save the session. If the app is stopped in between, Fedi must log in again as the same device, as a new device ID would not match the stored keys.
+- **Change:** adds `Client::stored_olm_account_meta`, which returns the user and device ID in the crypto store without activating a session. A store that can't be read gives an error, not "no account".
+- **Drop when:** upstream has a way to read these IDs before login.
+
+## Encryption
+
+### Don't share cross-signing keys on request
+
+`199afda1f`
+
+- **Why:** Fedi never sends its private cross-signing keys to the user's other devices. Upstream answers valid requests for them and has no setting to turn this off.
+- **Change:** adds `ClientBuilder::with_cross_signing_secret_sharing`, and the same setting on `OlmMachine` and its builder. The default is on, as upstream. Fedi turns it off. Other secrets, such as the backup key, and secrets that are pushed explicitly are not affected.
+- **Drop when:** upstream has such a setting.
+
+### Store a new Olm session together with its room key
+
+`333336f2f`
+
+- **Why:** the session created by a first Olm message was stored before the room key in that message. If the app was killed in between, the server sent the message again, but the session could no longer decrypt it. The room key was lost, and with it every message that uses it.
+- **Change:** stores new sessions, room keys and the sync position in one write. The commit message lists the related changes to the session cache and to how devices are written.
+- **Drop when:** upstream fixes [issue 7653](https://github.com/matrix-org/matrix-rust-sdk/issues/7653). It is still open.
+
+### Create only one key backup
+
+`e413b0a91`
+
+- **Why:** on a new account, the automatic setup and `Recovery::enable` can run at the same time, both find no backup, and create one each. The secret store can then hold the key of the backup that got replaced, and a new device can't read old messages.
+- **Change:** holds a lock from the check until the backup is created.
+- **Drop when:** upstream makes the check and the creation one step. It doesn't yet.
+
+### Read the stored backup key
+
+`621f9c77e`
+
+- **Why:** Fedi repairs accounts that were left with two backups by the problem above. For that it compares the backup key on the device with the current backup and with the key in the secret store.
+- **Change:** adds `Backups::stored_decryption_key`, which returns the key and the version of its backup.
+- **Drop when:** Fedi removes the repair, or upstream has such a method.
+
+### Send call keys to devices we don't know yet
+
+`07dc5e8c8`
+
+- **Why:** a widget names the devices a message is for. If nothing had queried the devices of a user yet, for example when two people start with a call, the message was not sent to them. Element Call ignores this failure, so the other side never got the media key and could not hear or see the caller.
+- **Change:** queries the devices of those users once, for at most five seconds, and sends again to the devices that were unknown. Only joined members of the room are queried.
+- **Drop when:** upstream queries unknown devices, or Element Call sends the key again. Upstream doesn't yet.
+
+## Direct messages
+
+### Keep m.direct complete when joining an invite
+
+`4084a1195`, `bce458ba7`
+
+- **Why:** `m.direct` is the list of the user's direct message rooms. Joining an invite could go wrong in two ways:
+  - The SDK updated an old local copy of the list, which removed a direct message room created moments before.
+  - If a sync processed the join before the `/join` request returned, the new room was never added.
+- **Change:** `4084a1195` makes `Room::set_is_direct` read the list from the server, under the lock that `Account::mark_as_dm` uses. `bce458ba7` checks whether the invite is direct before it sends `/join`.
+- **Drop when:** upstream fixes both. It still has both.
+
+## Sending
+
+### Don't block new messages while a redaction is sent
+
+`6619bc02d`
+
+- **Why:** if a message is deleted while it is being sent, the SDK redacts it once it is out. It held the store lock during that request, so on a slow network new messages in the room could not be queued until the request had finished.
+- **Change:** sends these redactions after releasing the lock.
+- **Drop when:** upstream stops holding the lock during the request. It still does.
+
+## Event cache and timeline
+
+### Callback for stored events
+
+`563c7fe99`
+
+- **Why:** Fedi sends payments and stable balance transfers as chat messages, and records them in its own database when the message reaches the event cache. The commit gives no reason; this one was worked out later from the code.
+- **Change:** adds `EventCache::add_event_handler`. The handler gets every event that is written to the event cache. It runs just before the write, and can get the same event more than once.
+- **Drop when:** upstream has a hook that covers the same events, or Fedi no longer needs it.
+
+### Latest event in stored chunks
+
+`92ad93858` (tests), `5e97c8a34` (fix)
+
+- **Why:** the latest event of a room was searched only in memory. Events loaded in the background are unloaded right away, so the search found nothing and loaded them again, in a loop.
+- **Change:** continues the search in the stored events, until a gap or the start of the room.
+- **Drop when:** the base includes upstream `8d5b7e225` and `3176d4cc7`, from which these were picked. Upstream also limits the search to a number of stored chunks (`8de215a0a`), which this fork does not have.
+
+### Outdated pagination overwrites the status
+
+`cd73ecace`
+
+- **Why:** a sync can unload older events while a pagination is running. The pagination could then still report that the start of the room had been reached, and older messages did not load until the next time the room was unloaded.
+- **Change:** a pagination sets the status only if the status is still about that pagination. Otherwise it starts again.
+- **Drop when:** upstream fixes this. It still sets the status unconditionally.
+
+### Timeline updates in the wrong order
+
+`7721ff356`
+
+- **Why:** a sync and a load from the store sent their timeline updates after releasing the lock on the state. The updates could arrive in the wrong order, and the timeline could show events that the cache had unloaded.
+- **Change:** sends the updates while the lock is held.
+- **Drop when:** the base includes upstream `a3c981c84` and `716c8f44a`, which fix the same problem.
+
+### Fedi's group tips don't count as unread
+
+`c1091987f`
+
+- **Why:** when someone tips a message in a group, Fedi sends a marker event of type `xyz.fedi.tip`, which doesn't count as unread. A device that can't decrypt the marker, for example because it joined later, sees an encrypted event, which does count.
+- **Change:** events with an `xyz.fedi.tip` relation never count as unread. The relation is not encrypted.
+- **Drop when:** Fedi stops sending these markers, or upstream lets an app choose which events count.
+
+### Message retention
+
+`fae2066f5`, `a9a6e8f7f`
+
+- **Why:** Fedi's disappearing messages set the retention policy of a room. Synapse only enforces policies of type `m.room.retention`, while upstream Ruma sends and requests `org.matrix.msc1763.retention`. Fedi also shows a change of the policy in the timeline.
+- **Change:** `fae2066f5` uses a Ruma revision that sends and requests `m.room.retention`, and still accepts the other type. `a9a6e8f7f` gives the event its own variant, `AnyOtherStateEventContentChange::RoomRetention`, so that the timeline exposes its content. It also rewraps comments in about 40 files, which can be left out in a rebase.
+- **Drop when:** Ruma uses the stable type, and upstream's timeline exposes the content of the event.
+
+### Calls whose focus has only an SFU URL
+
+`517d68a5f`
+
+- **Why:** Element Call can name the media server (SFU) of a call by `url` only. Ruma required two other fields, so the member could not be parsed and the room showed no active call.
+- **Change:** uses a Ruma revision with the upstream fixes, and adapts the tests.
+- **Drop when:** the base includes upstream `3f0c0888a`, `8949d196c` and `5a3b7b258`. Keep the test for a focus with only a `url` if upstream has none.
+
+## CI
+
+### Check script for changes to this fork
+
+`baa425eed`
+
+- **Why:** changes to this fork are checked before they are merged.
+- **Change:** adds a script under `.config` that checks `matrix-sdk` and `matrix-sdk-ffi`, and runs the send queue unit tests of `matrix-sdk`, with a pinned toolchain. It does not run the tests of the other patches.
+- **Drop when:** never, as long as the fork is maintained.
