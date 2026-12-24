@@ -15,6 +15,7 @@ Each entry says why Fedi needs the patch, what it changes, and when it can be dr
 | [Latest event in stored chunks](#latest-event-in-stored-chunks) | Picked from upstream |
 | [Calls whose focus has only an SFU URL](#calls-whose-focus-has-only-an-sfu-url) | Upstream supports this now |
 | [Timeline updates in the wrong order](#timeline-updates-in-the-wrong-order) | Upstream fixed the same problem |
+| [Slower checks while offline](#slower-checks-while-offline) | Picked from upstream |
 | [Older unicode-normalization](#older-unicode-normalization) | Fedi's dependencies no longer need it |
 
 ## Dependencies
@@ -183,6 +184,16 @@ Each entry says why Fedi needs the patch, what it changes, and when it can be dr
 - **Why:** if a message is deleted while it is being sent, the SDK redacts it once it is out. It held the store lock during that request, so on a slow network new messages in the room could not be queued until the request had finished.
 - **Change:** sends these redactions after releasing the lock.
 - **Drop when:** upstream stops holding the lock during the request. It still does.
+
+## Sync
+
+### Slower checks while offline
+
+`29b7a364b`
+
+- **Why:** while offline, the sync service asks the homeserver for `/versions` until it answers. On wasm, a failed request is not retried with a growing delay as on other platforms, so the web app sent about 10 checks a second for as long as it was offline.
+- **Change:** waits 1 second instead of 100 milliseconds after a failed check.
+- **Drop when:** the base includes upstream `f5098a9f6`, from which this was picked. That base also has `ebdf4c648`, which sends the check without an access token. Synapse can let browsers cache that response, and a cached answer makes the sync service believe that it is online: it then syncs, fails and starts over without a pause. Before you move the base, make this check skip the browser's cache (`no-store`) on wasm.
 
 ## Event cache and timeline
 
