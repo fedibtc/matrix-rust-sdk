@@ -1,4 +1,7 @@
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+};
 
 use assert_matches::assert_matches;
 use matrix_sdk::{
@@ -565,6 +568,106 @@ async fn test_restore_cross_signing_from_secret_store() {
     );
 
     server.verify().await;
+}
+
+#[async_test]
+async fn test_export_cross_signing_keys() {
+    const CROSS_SIGNING_KEYS: [&str; 3] =
+        ["m.cross_signing.master", "m.cross_signing.self_signing", "m.cross_signing.user_signing"];
+
+    let (client, server) = logged_in_client_with_server().await;
+
+    mock_secret_store_key(
+        &server,
+        client.user_id().unwrap(),
+        "bmur2d9ypPUH1msSwCxQOJkuKRmJI55e",
+        "xv5b6/p3ExEw++wTyfSHEg==",
+        "ujBBbXahnTAMkmPUX2/0+VTfUh63pGyVRuBcDMgmJC8=",
+    )
+    .await;
+
+    // The server keeps the secrets that we upload.
+    let stored: Arc<Mutex<BTreeMap<String, serde_json::Value>>> = Default::default();
+    let secret_path =
+        || path_regex(r"/account_data/m\.(cross_signing\.[a-z_]+|megolm_backup\.v1)$");
+    let name =
+        |request: &wiremock::Request| request.url.path().rsplit('/').next().unwrap().to_owned();
+
+    Mock::given(method("GET"))
+        .and(secret_path())
+        .respond_with({
+            let stored = stored.clone();
+            move |request: &wiremock::Request| match stored.lock().unwrap().get(&name(request)) {
+                Some(content) => ResponseTemplate::new(200).set_body_json(content),
+                None => ResponseTemplate::new(404).set_body_json(json!({
+                    "errcode": "M_NOT_FOUND",
+                    "error": "Account data not found"
+                })),
+            }
+        })
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(secret_path())
+        .respond_with({
+            let stored = stored.clone();
+            move |request: &wiremock::Request| {
+                stored.lock().unwrap().insert(name(request), request.body_json().unwrap());
+                ResponseTemplate::new(200).set_body_json(json!({}))
+            }
+        })
+        .mount(&server)
+        .await;
+
+    for (endpoint, response) in [
+        ("keys/upload", json!({ "one_time_key_counts": {} })),
+        ("keys/query", json!({ "device_keys": {} })),
+        ("keys/device_signing/upload", json!({})),
+        ("keys/signatures/upload", json!({ "failures": {} })),
+        ("room_keys/version", json!({ "version": "1" })),
+    ] {
+        Mock::given(method("POST"))
+            .and(path_regex(format!("/{endpoint}$")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(response))
+            .mount(&server)
+            .await;
+    }
+
+    let encryption = client.encryption();
+    let secret_store =
+        encryption.secret_storage().open_secret_store(SECRET_STORE_KEY).await.unwrap();
+
+    // Without cross-signing keys there is nothing to upload.
+    assert!(!secret_store.export_cross_signing_keys().await.unwrap());
+    assert!(stored.lock().unwrap().is_empty());
+
+    encryption.bootstrap_cross_signing(None).await.unwrap();
+    encryption.backups().create().await.unwrap();
+
+    // The backup recovery key is not uploaded.
+    assert!(secret_store.export_cross_signing_keys().await.unwrap());
+    assert!(stored.lock().unwrap().keys().eq(CROSS_SIGNING_KEYS));
+    let first_upload = stored.lock().unwrap().clone();
+
+    // If the keys are already there, they stay as they are.
+    assert!(!secret_store.export_cross_signing_keys().await.unwrap());
+    assert_eq!(*stored.lock().unwrap(), first_upload);
+
+    for name in CROSS_SIGNING_KEYS {
+        let secret = secret_store.get_secret(name).await.unwrap().unwrap();
+
+        stored.lock().unwrap().remove(name);
+        assert!(secret_store.export_cross_signing_keys().await.unwrap());
+        assert_eq!(secret_store.get_secret(name).await.unwrap().as_ref(), Some(&secret));
+
+        secret_store.put_secret(name, "another key").await.unwrap();
+        assert!(secret_store.export_cross_signing_keys().await.unwrap());
+        assert_eq!(secret_store.get_secret(name).await.unwrap().as_ref(), Some(&secret));
+    }
+
+    // Uploading all secrets includes the backup recovery key.
+    secret_store.export_secrets().await.unwrap();
+    assert!(stored.lock().unwrap().contains_key("m.megolm_backup.v1"));
 }
 
 #[async_test]

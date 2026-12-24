@@ -502,7 +502,9 @@ impl Recovery {
     /// information is inconsistent, create a new key backup.
     ///
     /// Please read the documentation for [`SecretStore::import_secrets()`] for
-    /// more information about the recovery of identity information.
+    /// more information about the recovery of identity information. Unlike that
+    /// method, this one stops if the cross-signing keys can't be imported, and
+    /// leaves the backup as it is.
     ///
     /// This will create a new key backup if:
     ///
@@ -531,7 +533,12 @@ impl Recovery {
         let store =
             self.client.encryption().secret_storage().open_secret_store(recovery_key).await?;
 
-        let delete_and_recreate_backup = match store.import_secrets().await {
+        // Unlike `SecretStore::import_secrets()`, stop if the cross-signing
+        // keys can't be imported: a backup must not be deleted in that
+        // case.
+        store.import_cross_signing_keys().await?;
+
+        let delete_and_recreate_backup = match store.maybe_enable_backups().await {
             Ok(()) => false,
             Err(SecretStorageError::InconsistentBackupDecryptionKey) => {
                 warn!(

@@ -24,6 +24,7 @@ use matrix_sdk::{
     encryption::{
         BackupDownloadStrategy, EncryptionSettings,
         backups::{BackupState, UploadState, futures::SteadyStateError},
+        recovery::RecoveryError,
         secret_storage::{SecretStorageError, SecretStore},
     },
     test_utils::{
@@ -39,10 +40,13 @@ use matrix_sdk_base::crypto::{
 use matrix_sdk_common::timeout::timeout;
 use matrix_sdk_test::{JoinedRoomBuilder, SyncResponseBuilder, TestResult, async_test};
 use ruma::{
-    EventId, RoomId, TransactionId,
+    EventId, RoomId, TransactionId, UserId,
     api::client::room::create_room::v3::Request as CreateRoomRequest,
     assign, event_id,
-    events::room::message::{RoomMessageEvent, RoomMessageEventContent},
+    events::{
+        room::message::{RoomMessageEvent, RoomMessageEventContent},
+        secret::request::SecretName,
+    },
     owned_device_id, owned_user_id, room_id, user_id,
 };
 use serde_json::{Value, json};
@@ -1041,6 +1045,76 @@ async fn test_enable_from_secret_storage() -> TestResult {
 }
 
 #[async_test]
+async fn test_enable_from_secret_storage_with_unusable_cross_signing_keys() -> TestResult {
+    let session = matrix_session_example2();
+    let user_id = session.meta.user_id.clone();
+    let (builder, server) = test_client_builder_with_server().await;
+    let client = builder.request_config(RequestConfig::new().disable_retry()).build().await?;
+
+    client.restore_session(session).await?;
+
+    mock_unusable_master_key(&user_id, &server).await;
+
+    let store = init_secret_store(&client, &server).await;
+    mock_query_key_backup(&server).await;
+
+    let import_error = store.import_secrets().await.unwrap_err();
+    assert_matches!(
+        import_error,
+        SecretStorageError::ImportError { name: SecretName::CrossSigningMasterKey, .. }
+    );
+
+    // The backup key doesn't depend on the cross-signing keys, so we got it.
+    assert_eq!(client.encryption().backups().state(), BackupState::Enabled);
+    assert!(client.encryption().backups().are_enabled().await);
+
+    Ok(())
+}
+
+#[async_test]
+async fn test_recover_and_fix_backup_keeps_backup_with_unusable_cross_signing_keys() -> TestResult {
+    let session = matrix_session_example2();
+    let user_id = session.meta.user_id.clone();
+    let (builder, server) = test_client_builder_with_server().await;
+    let client = builder.request_config(RequestConfig::new().disable_retry()).build().await?;
+
+    client.restore_session(session).await?;
+
+    mock_unusable_master_key(&user_id, &server).await;
+    // The backup key can't be fetched either. On its own, that would replace
+    // the backup.
+    Mock::given(method("GET"))
+        .and(path(format!("_matrix/client/r0/user/{user_id}/account_data/m.megolm_backup.v1")))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+    for changing_method in ["DELETE", "PUT", "POST"] {
+        Mock::given(method(changing_method))
+            .and(path_regex("/(room_keys|account_data)/"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+    }
+    init_secret_store(&client, &server).await;
+    mock_query_key_backup(&server).await;
+
+    let error =
+        client.encryption().recovery().recover_and_fix_backup("mypassphrase").await.unwrap_err();
+    assert_matches!(
+        error,
+        RecoveryError::SecretStorage(SecretStorageError::ImportError {
+            name: SecretName::CrossSigningMasterKey,
+            ..
+        })
+    );
+
+    server.verify().await;
+
+    Ok(())
+}
+
+#[async_test]
 async fn test_enable_from_secret_storage_no_existing_backup() -> TestResult {
     let session = matrix_session_example2();
     let (builder, server) = test_client_builder_with_server().await;
@@ -1626,6 +1700,26 @@ async fn mock_get_event(
         .and(header("authorization", "Bearer 1234"))
         .respond_with(ResponseTemplate::new(200).set_body_json(event_json))
         .expect(2)
+        .mount(server)
+        .await;
+}
+
+/// The master key in secret storage was encrypted with another key.
+async fn mock_unusable_master_key(user_id: &UserId, server: &wiremock::MockServer) {
+    const KEY_ID: &str = "yJWwBm2Ts8jHygTBslKpABFyykavhhfA";
+
+    Mock::given(method("GET"))
+        .and(path(format!("_matrix/client/r0/user/{user_id}/account_data/m.cross_signing.master")))
+        .and(header("authorization", "Bearer 1234"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "encrypted": {
+                KEY_ID: {
+                    "ciphertext": "lCRSSA1lChONEXj/8RyogsgAa8ouQwYDnLr4XBCheRikrZykLRzPCx3doCE=",
+                    "iv": "bdfCwu+ECYgZ/jWTkGrQ/A==",
+                    "mac": "NXeV1dZaOe2JLvQ6Hh6tFto7AgFFdaQnY0l9pruwdtE="
+                }
+            }
+        })))
         .mount(server)
         .await;
 }
