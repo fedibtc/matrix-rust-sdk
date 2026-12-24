@@ -205,6 +205,13 @@ Each entry says why Fedi needs the patch, what it changes, and when it can be dr
 - **Change:** waits 1 second instead of 100 milliseconds after a failed check.
 - **Drop when:** the base includes upstream `f5098a9f6`, from which this was picked. That base also has `ebdf4c648`, which sends the check without an access token. Synapse can let browsers cache that response, and a cached answer makes the sync service believe that it is online: it then syncs, fails and starts over without a pause. Before you move the base, make this check skip the browser's cache (`no-store`) on wasm.
 
+### An answered invite doesn't come back
+
+- **Why:** the server can answer a sync before it handles a join, and that answer can arrive after the join has finished. The room then went back to being an invite until the next answer. In that time, messages and calls were refused, a message already waiting to be sent got stuck, and the stored members were lost. A declined invite could come back the same way.
+- **Change:** when the client joins or leaves a room, it remembers the room's `bump_stamp`. For an invite, Synapse sends the position of the invite's event there. An invite whose stamp isn't higher than the remembered one was already answered, and is ignored. A new invite has a higher stamp.
+- **Limit:** an invite that comes without a `bump_stamp`, or to a room that this client didn't know when it joined, still counts. On a server whose stamps don't only grow, a new invite could be ignored.
+- **Drop when:** upstream ignores such invites. It doesn't yet.
+
 ## Event cache and timeline
 
 ### Callback for stored events
