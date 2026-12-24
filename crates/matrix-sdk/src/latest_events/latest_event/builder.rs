@@ -50,7 +50,10 @@ use crate::{
 pub(super) struct Builder;
 
 impl Builder {
-    /// Create a new [`LatestEventValue::Remote`].
+    /// Create a new [`LatestEventValue::Remote`], or a new
+    /// [`LatestEventValue::LocalHasBeenSent`] if our user has sent an event
+    /// that neither a sync nor a pagination has brought yet. It isn't part of
+    /// the events of the room, but it's more recent than them.
     pub async fn new_remote(
         room_event_cache: &RoomEventCache,
         current_event: LatestEventValue,
@@ -72,8 +75,15 @@ impl Builder {
         // Track the most recent edit for each event.
         let mut latest_edit_for_event: HashMap<OwnedEventId, TimelineEvent> = HashMap::new();
 
+        let find_sent_event = |event: &TimelineEvent| {
+            filter_timeline_event(event, None, own_user_id, power_levels)
+                .is_break()
+                .then(|| new_sent(event))
+                .flatten()
+        };
+
         let outcome = room_event_cache
-            .rfind_map_event_until_gap_by(|event| {
+            .rfind_map_event_until_gap_by(find_sent_event, |event| {
                 // At least one event lives in-memory: we consider the room is not empty.
                 room_has_been_emptied = false;
 
@@ -113,7 +123,7 @@ impl Builder {
                             let replacement = edit.kind.raw();
                             let replacement_encryption_info = event.kind.encryption_info();
 
-                            Some(
+                            Some(LatestEventValue::Remote(
                                 match check_validity_of_replacement_events(
                                     original,
                                     original_encryption_info.map(|e| &(**e)),
@@ -128,9 +138,9 @@ impl Builder {
                                         event.clone()
                                     }
                                 },
-                            )
+                            ))
                         } else {
-                            Some(event.clone())
+                            Some(LatestEventValue::Remote(event.clone()))
                         }
                     }
                 }
@@ -138,8 +148,8 @@ impl Builder {
             .await;
 
         let need_more_events = match outcome {
-            Ok(RFindMapOutcome::Found(event)) => {
-                return (Some(LatestEventValue::Remote(event)), NeedMoreEvents::No);
+            Ok(RFindMapOutcome::Found(value)) => {
+                return (Some(value), NeedMoreEvents::No);
             }
             Ok(RFindMapOutcome::ReachedGap) => NeedMoreEvents::Yes,
             Ok(RFindMapOutcome::ReachedStart) => NeedMoreEvents::No,
@@ -316,9 +326,9 @@ impl Builder {
                     // last local one: not from the buffer, not from the Event
                     // Cache!.
                     if buffer_of_values_for_local_events.last().is_none() {
-                        // Try to resolve to a remote value from the event cache
-                        // first. The remote echo might already have been
-                        // processed before we get here.
+                        // Try to get the value from the event cache first. It
+                        // remembers the sent event, and the remote echo might
+                        // already have been processed before we get here.
                         if let Ok(Some(_)) = room_event_cache.find_event(event_id).await
                             && let (Some(latest_event_value), _) = Self::new_remote(
                                 room_event_cache,
@@ -472,6 +482,23 @@ impl Builder {
             Self::new_remote(room_event_cache, current_event, own_user_id, power_levels).await.0
         }
     }
+}
+
+/// Create a new [`LatestEventValue::LocalHasBeenSent`] from an event the Event
+/// Cache remembers until a sync or a pagination brings it.
+fn new_sent(event: &TimelineEvent) -> Option<LatestEventValue> {
+    let raw = event.raw();
+
+    Some(LatestEventValue::LocalHasBeenSent {
+        event_id: event.event_id()?.to_owned(),
+        value: LocalLatestEventValue {
+            timestamp: event.timestamp().unwrap_or_else(MilliSecondsSinceUnixEpoch::now),
+            content: SerializableEventContent::from_raw(
+                raw.get_field("content").ok()??,
+                raw.get_field("type").ok()??,
+            ),
+        },
+    })
 }
 
 /// A buffer of the current [`LatestEventValue`] computed for local events seen

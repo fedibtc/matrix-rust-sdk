@@ -219,7 +219,7 @@ impl RoomEventCacheState {
 
     /// Return the events our user has sent, that neither a sync nor a
     /// pagination has brought yet.
-    pub fn sent_events(&self) -> impl Iterator<Item = &Event> {
+    pub fn sent_events(&self) -> impl DoubleEndedIterator<Item = &Event> {
         self.sent_events.events()
     }
 

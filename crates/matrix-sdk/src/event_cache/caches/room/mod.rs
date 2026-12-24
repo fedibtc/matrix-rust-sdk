@@ -192,12 +192,6 @@ impl RoomEventCache {
         ))
     }
 
-    /// Get an event our user has sent, if neither a sync nor a pagination has
-    /// brought it yet.
-    pub(crate) async fn sent_event(&self, event_id: &EventId) -> Result<Option<Event>> {
-        Ok(self.inner.state.read().await?.sent_event(event_id).cloned())
-    }
-
     /// Return a [`RoomPagination`] type useful for running back-pagination
     /// queries in the current room.
     pub fn pagination(&self) -> RoomPagination {
@@ -224,14 +218,26 @@ impl RoomEventCache {
     ///
     /// Contrary to [`Self::rfind_map_event_in_memory_by`], it also reads the
     /// stored chunks preceding the in-memory ones.
-    pub(crate) async fn rfind_map_event_until_gap_by<O, P>(
+    ///
+    /// Before that, `sent_predicate` receives the events our user has sent,
+    /// that neither a sync nor a pagination has brought yet, starting from the
+    /// most recent one: they are more recent than the events of the room.
+    pub(crate) async fn rfind_map_event_until_gap_by<O, S, P>(
         &self,
+        sent_predicate: S,
         predicate: P,
     ) -> Result<RFindMapOutcome<O>>
     where
+        S: FnMut(&Event) -> Option<O>,
         P: FnMut(&Event) -> Option<O>,
     {
-        self.inner.state.read().await?.rfind_map_event_until_gap_by(predicate).await
+        let state = self.inner.state.read().await?;
+
+        if let Some(found) = state.sent_events().rev().find_map(sent_predicate) {
+            return Ok(RFindMapOutcome::Found(found));
+        }
+
+        state.rfind_map_event_until_gap_by(predicate).await
     }
 
     /// Try to find an event by ID in this room.

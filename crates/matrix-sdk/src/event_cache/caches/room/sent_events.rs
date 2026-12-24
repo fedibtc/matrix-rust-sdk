@@ -111,7 +111,7 @@ impl SentEvents {
     }
 
     /// Get all the events.
-    pub fn events(&self) -> impl Iterator<Item = &Event> {
+    pub fn events(&self) -> impl DoubleEndedIterator<Item = &Event> {
         self.0.iter().map(|sent_event| &sent_event.event)
     }
 

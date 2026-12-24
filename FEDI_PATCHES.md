@@ -248,7 +248,7 @@ The commit that adds this entry
   - The timeline shows the sent events at its end, as local echoes that are already sent. They are still there after a restart.
   - A limited sync can leave a sent event in a gap. The event then leaves the list with the next sync that has new events, and a pagination brings it back at its place.
   - The send queue stores the event before it forgets the request, so that the event is always in one of the two. It also does so if the room has no events yet, and for a message that is deleted while it is being sent.
-  - The latest event of a room stays the sent one until the server's version arrives.
+  - The latest event of a room is the last sent one until the server's version arrives, and then that version, although it has the same ID.
   - `RoomEventCache::events` and `subscribe` don't include the sent events. Use `events_with_sent_events` or `subscribe_with_sent_events`. `find_event` finds both.
 - **In a rebase:** keep `insert_sent_event_from_send_queue` from adding events to the room's linked chunk, which is what upstream does since `40738ae11`.
 - **Drop when:** upstream no longer adds sent events to the room's events before a sync brings them.
