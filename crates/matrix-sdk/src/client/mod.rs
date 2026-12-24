@@ -263,6 +263,20 @@ pub(crate) struct ClientLocks {
     #[cfg(feature = "e2e-encryption")]
     pub(crate) group_session_deduplicated_handler: DeduplicatingHandler<OwnedRoomId>,
 
+    /// Lock ensuring that only one task at a time uploads our device keys and
+    /// one-time keys.
+    ///
+    /// It must be held from the moment the upload request is created until its
+    /// response was given to the [`OlmMachine`]. Otherwise two tasks can both
+    /// upload the device keys, one of them without the signature of our user
+    /// identity. If the server handles that one last, the signature is lost.
+    ///
+    /// Get this lock before the one of the [`OlmMachine`].
+    ///
+    /// [`OlmMachine`]: matrix_sdk_base::crypto::OlmMachine
+    #[cfg(feature = "e2e-encryption")]
+    pub(crate) keys_upload_lock: Mutex<()>,
+
     /// Lock making sure we're only doing one key claim request at a time.
     #[cfg(feature = "e2e-encryption")]
     pub(crate) key_claim_lock: Mutex<()>,
