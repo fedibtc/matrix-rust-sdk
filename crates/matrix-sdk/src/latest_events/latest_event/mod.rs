@@ -115,17 +115,6 @@ impl LatestEvent {
         }
 
         let current_event = self.current_value.get().await;
-
-        if let LatestEventValue::LocalHasBeenSent { event_id, .. } = &current_event
-            && let Ok(Some(sent_event)) = room_event_cache.sent_event(event_id).await
-            && !sent_event.raw().deserialize().is_ok_and(|event| event.is_redacted())
-        {
-            // Neither a sync nor a pagination has brought the event our user
-            // has sent. It isn't part of the events of the room
-            // yet, but it's still the most recent one.
-            return NeedMoreEvents::No;
-        }
-
         let (new_value, need_more_events) =
             Builder::new_remote(room_event_cache, current_event, own_user_id, power_levels).await;
 
@@ -257,6 +246,10 @@ impl LatestEvent {
                     _,
                     LatestEventValue::LocalIsSending(_) | LatestEventValue::LocalCannotBeSent(_),
                 ) => true,
+
+                // The sent event has been received, yes: the event ID is the
+                // same, but the event is no longer local.
+                (LatestEventValue::LocalHasBeenSent { .. }, LatestEventValue::Remote(_)) => true,
 
                 // If both event IDs are known, do an update if they're
                 // different. If either is unknown, the two values cannot be
@@ -848,6 +841,120 @@ mod tests_latest_event {
                 }
             );
         }
+    }
+
+    #[async_test]
+    async fn test_sent_event_in_the_order_of_the_send_queue() {
+        let room_id = owned_room_id!("!r0");
+        let user_id = user_id!("@mnt_io:matrix.org");
+        let event_factory = EventFactory::new().sender(user_id).room(&room_id);
+
+        let event_id_a = event_id!("$a");
+        let event_id_b = event_id!("$b");
+
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room = server.sync_joined_room(&client, &room_id).await;
+        let weak_room = WeakRoom::new(client.downgrade(), room_id.clone());
+
+        let (room_event_cache, _drop_handles) =
+            client.event_cache().unwrap().room(&room_id).await.unwrap();
+        let room_send_queue = client.send_queue().for_room(room);
+
+        let mut latest_event = LatestEvent::new(&weak_room, None);
+
+        // The room has an event.
+        server
+            .sync_room(
+                &client,
+                JoinedRoomBuilder::new(&room_id)
+                    .add_timeline_event(event_factory.text_msg("A").event_id(event_id_a)),
+            )
+            .await;
+        sleep(Duration::from_millis(300)).await;
+
+        latest_event.update_with_event_cache(&room_event_cache, user_id, None).await;
+
+        assert_matches!(latest_event.current_value.get().await, LatestEventValue::Remote(remote) => {
+            assert_eq!(remote.event_id(), Some(event_id_a));
+        });
+
+        let new_local_event = |transaction_id: &OwnedTransactionId, body| {
+            RoomSendQueueUpdate::NewLocalEvent(LocalEcho {
+                transaction_id: transaction_id.clone(),
+                content: new_local_echo_content(&room_send_queue, transaction_id, body),
+            })
+        };
+
+        // The send queue sends another one. The event cache remembers it before
+        // the send queue says that it's sent.
+        let transaction_id_b = OwnedTransactionId::from("txnid_b");
+        latest_event
+            .update_with_send_queue(
+                &new_local_event(&transaction_id_b, "B"),
+                &room_event_cache,
+                user_id,
+                None,
+            )
+            .await;
+        room_event_cache
+            .insert_sent_event_from_send_queue(
+                event_factory.text_msg("B").event_id(event_id_b).into(),
+            )
+            .await
+            .unwrap();
+
+        let transaction_id_c = OwnedTransactionId::from("txnid_c");
+
+        for update in [
+            RoomSendQueueUpdate::SentEvent {
+                transaction_id: transaction_id_b,
+                event_id: event_id_b.to_owned(),
+            },
+            // Something that isn't suitable for a latest event, like a
+            // reaction, is sent.
+            RoomSendQueueUpdate::SentEvent {
+                transaction_id: OwnedTransactionId::from("txnid_reaction"),
+                event_id: owned_event_id!("$reaction"),
+            },
+            // A third event is cancelled.
+            new_local_event(&transaction_id_c, "C"),
+            RoomSendQueueUpdate::CancelledLocalEvent { transaction_id: transaction_id_c },
+        ] {
+            latest_event.update_with_send_queue(&update, &room_event_cache, user_id, None).await;
+
+            let current_value = latest_event.current_value.get().await;
+
+            if matches!(update, RoomSendQueueUpdate::NewLocalEvent(_)) {
+                assert_matches!(current_value, LatestEventValue::LocalIsSending(_));
+            } else {
+                assert_matches!(current_value, LatestEventValue::LocalHasBeenSent { event_id, value } => {
+                    assert_eq!(event_id, event_id_b);
+                    assert_matches!(
+                        value.content.deserialize().unwrap(),
+                        AnyMessageLikeEventContent::RoomMessage(content) => {
+                            assert_eq!(content.body(), "B");
+                        }
+                    );
+                });
+            }
+        }
+
+        // A sync brings the event alone: it isn't local any more.
+        server
+            .sync_room(
+                &client,
+                JoinedRoomBuilder::new(&room_id)
+                    .add_timeline_event(event_factory.text_msg("B").event_id(event_id_b)),
+            )
+            .await;
+        sleep(Duration::from_millis(300)).await;
+
+        latest_event.update_with_event_cache(&room_event_cache, user_id, None).await;
+
+        assert_matches!(latest_event.current_value.get().await, LatestEventValue::Remote(remote) => {
+            assert_eq!(remote.event_id(), Some(event_id_b));
+        });
     }
 
     #[async_test]
