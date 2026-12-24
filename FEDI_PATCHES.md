@@ -138,6 +138,30 @@ Each entry says why Fedi needs the patch, what it changes, and when it can be dr
 - **Change:** queries the devices of those users once, for at most five seconds, and sends again to the devices that were unknown. Only joined members of the room are queried.
 - **Drop when:** upstream queries unknown devices, or Element Call sends the key again. Upstream doesn't yet.
 
+### Keep our identity verified when a late response comes
+
+`7d409567d`
+
+- **Why:** while a device verifies its own identity, the handling of an older `/keys/query` response could store an unverified copy of the identity afterwards. The device then ignored the backup key that the user's other device sends to it.
+- **Change:** only one task at a time writes identities, and it compares with the stored one first. With the same master key, the identity stays verified. With another one, it is a verification violation.
+- **Drop when:** upstream fixes this.
+
+### Get the backup key even if the saved cross-signing keys are old
+
+`b56203e52`
+
+- **Why:** `SecretStore::import_secrets` stopped when the cross-signing keys in secret storage did not match the public ones of the account. It then never got to the backup key, which was still good, and old messages could not be read.
+- **Change:** it now imports both, and reports the cross-signing error afterwards. `Recovery::recover_and_fix_backup` still stops at that error, so that it does not delete a backup in that case.
+- **Drop when:** upstream imports the two independently.
+
+### Export only the cross-signing keys
+
+`54280c5f1`
+
+- **Why:** Fedi repairs restored accounts whose secret storage holds old cross-signing keys. `SecretStore::export_secrets` would replace the backup key there as well.
+- **Change:** adds `SecretStore::export_cross_signing_keys`, which uploads only the cross-signing keys, and only if they differ from the saved ones.
+- **Drop when:** Fedi removes the repair, or upstream has such a method.
+
 ## Direct messages
 
 ### Keep m.direct complete when joining an invite
