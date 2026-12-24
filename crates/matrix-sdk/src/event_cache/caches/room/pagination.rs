@@ -395,14 +395,19 @@ impl PaginatedCache for Arc<RoomEventCacheInner> {
         )
         .await?;
 
+        let received_event_ids = events
+            .iter()
+            .filter_map(|event| event.event_id().map(ToOwned::to_owned))
+            .collect::<Vec<_>>();
+
         // If not all the events have been back-paginated, we need to remove the
         // previous ones, otherwise we can end up with misordered events.
         //
         // Consider the following scenario:
         //
         // - sync returns [D, E, F]
-        // - then sync returns [] with a previous batch token PB1, so the internal
-        //   linked chunk state is [D, E, F, PB1].
+        // - then sync returns [] with a previous batch token PB1, so the
+        //   internal linked chunk state is [D, E, F, PB1].
         // - back-paginating with PB1 may return [A, B, C, D, E, F].
         //
         // Only inserting the new events when replacing PB1 would result in a
@@ -435,6 +440,8 @@ impl PaginatedCache for Arc<RoomEventCacheInner> {
 
         // Update the store.
         state.propagate_changes().await?;
+
+        state.remove_received_sent_events(&received_event_ids).await?;
 
         // A back-pagination can't include new read receipt events, as those are
         // ephemeral events not included in /messages responses, so we can

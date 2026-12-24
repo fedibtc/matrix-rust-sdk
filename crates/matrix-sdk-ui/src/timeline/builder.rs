@@ -169,7 +169,12 @@ impl TimelineBuilder {
         // We should use the initial events returned here, since fetching them
         // separately later would race with the updates sent to
         // the subscriber, and events could be received twice.
-        let (initial_events, event_subscriber) = room_event_cache.subscribe().await?;
+        //
+        // The send queue comes first: an event that is sent in the meantime is
+        // then in both, and not in none of them.
+        let (local_echoes, send_queue_stream) = room.send_queue().subscribe().await?;
+        let (initial_events, sent_events, event_subscriber) =
+            room_event_cache.subscribe_with_sent_events().await?;
 
         let is_room_encrypted = room
             .latest_encryption_state()
@@ -200,6 +205,12 @@ impl TimelineBuilder {
         let InitFocusResult { focus_task, has_events } =
             controller.init_focus(initial_events).await?;
 
+        controller.handle_sent_events(sent_events).await;
+
+        for echo in local_echoes {
+            controller.handle_local_echo(echo).await;
+        }
+
         let room_update_join_handle = room
             .client()
             .task_monitor()
@@ -225,16 +236,10 @@ impl TimelineBuilder {
 
         let local_echo_listener_handle = {
             let timeline_controller = controller.clone();
-            let (local_echoes, send_queue_stream) = room.send_queue().subscribe().await?;
 
             room.client()
                 .task_monitor()
                 .spawn_infinite_task("timeline::local_echo_listener", {
-                    // Handles existing local echoes first.
-                    for echo in local_echoes {
-                        timeline_controller.handle_local_echo(echo).await;
-                    }
-
                     let span = info_span!(
                         parent: Span::none(),
                         "local_echo_handler",

@@ -156,19 +156,14 @@ async fn test_abort_acts_on_the_shown_edit() {
     assert_eq!(item.content().as_message().unwrap().body(), "second");
     assert_matches!(item.edit_send_state(), Some(EventSendState::NotSentYet { .. }));
 
-    // Sent, then the remote echo clears the send state.
+    // Sent. It stays a local echo until a sync brings it.
     assert_let_timeout!(Some(updates) = stream.next());
-    assert_eq!(updates.len(), 2);
+    assert_eq!(updates.len(), 1);
 
     assert_let!(VectorDiff::Set { index: 1, value: item } = &updates[0]);
     let item = item.as_event().unwrap();
     assert_eq!(item.content().as_message().unwrap().body(), "second");
     assert_matches!(item.edit_send_state(), Some(EventSendState::Sent { .. }));
-
-    assert_let!(VectorDiff::Set { index: 1, value: item } = &updates[1]);
-    let item = item.as_event().unwrap();
-    assert_eq!(item.content().as_message().unwrap().body(), "second");
-    assert_matches!(item.edit_send_state(), None);
 
     assert_pending!(stream);
 }
@@ -234,19 +229,14 @@ async fn test_retry_failed_edit() {
         Some(EventSendState::NotSentYet { .. })
     );
 
-    // Sent, then the remote echo clears the send state.
+    // Sent. It stays a local echo until a sync brings it.
     assert_let_timeout!(Some(updates) = stream.next());
-    assert_eq!(updates.len(), 2);
+    assert_eq!(updates.len(), 1);
 
     assert_let!(VectorDiff::Set { index: 1, value: item } = &updates[0]);
     let item = item.as_event().unwrap();
     assert_eq!(item.content().as_message().unwrap().body(), "edited");
     assert_matches!(item.edit_send_state(), Some(EventSendState::Sent { .. }));
-
-    assert_let!(VectorDiff::Set { index: 1, value: item } = &updates[1]);
-    let item = item.as_event().unwrap();
-    assert_eq!(item.content().as_message().unwrap().body(), "edited");
-    assert_matches!(item.edit_send_state(), None);
 
     // Once sent, there's nothing local left to abort.
     assert!(!timeline.abort_send(&item_id, SendTarget::Edit).await.unwrap());
@@ -370,19 +360,14 @@ async fn test_retry_failed_redaction() {
         Some(EventSendState::NotSentYet { .. })
     );
 
-    // Sent, then the remote echo clears the send state.
+    // Sent. It stays a local echo until a sync brings it.
     assert_let_timeout!(Some(updates) = stream.next());
-    assert_eq!(updates.len(), 2);
+    assert_eq!(updates.len(), 1);
 
     assert_let!(VectorDiff::Set { index: 1, value: item } = &updates[0]);
     let item = item.as_event().unwrap();
     assert!(item.content().is_redacted());
     assert_matches!(item.redaction_send_state(), Some(EventSendState::Sent { .. }));
-
-    assert_let!(VectorDiff::Set { index: 1, value: item } = &updates[1]);
-    let item = item.as_event().unwrap();
-    assert!(item.content().is_redacted());
-    assert_matches!(item.redaction_send_state(), None);
 
     assert_pending!(stream);
 }
@@ -484,9 +469,9 @@ async fn test_abort_and_retry_failed_reaction() {
         Some(EventSendState::NotSentYet { .. })
     );
 
-    // Sent, then the remote echo clears the send state.
+    // Sent. It stays a local echo until a sync brings it.
     assert_let_timeout!(Some(updates) = stream.next());
-    assert_eq!(updates.len(), 2);
+    assert_eq!(updates.len(), 1);
 
     assert_let!(VectorDiff::Set { index: 1, value: item } = &updates[0]);
     let reactions = item.as_event().unwrap().reactions();
@@ -494,10 +479,6 @@ async fn test_abort_and_retry_failed_reaction() {
         reactions.get(key).unwrap().get(user_id).unwrap().send_state,
         Some(EventSendState::Sent { .. })
     );
-
-    assert_let!(VectorDiff::Set { index: 1, value: item } = &updates[1]);
-    let reactions = item.as_event().unwrap().reactions();
-    assert_matches!(reactions.get(key).unwrap().get(user_id).unwrap().send_state, None);
 
     assert_pending!(stream);
 }

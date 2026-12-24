@@ -1192,13 +1192,14 @@ impl EventCacheStore for SqliteEventCacheStore {
                 //
                 // The current solution is to run two queries:
                 //
-                // - one to get each chunk and its number of events, by doing a single `SELECT`
-                //   query over the `event_chunks` table, grouping by chunk ids. This gives us a
-                //   list of `(chunk_id, num_events)` pairs, which can be transformed into a
+                // - one to get each chunk and its number of events, by doing a
+                //   single `SELECT` query over the `event_chunks` table,
+                //   grouping by chunk ids. This gives us a list of `(chunk_id,
+                //   num_events)` pairs, which can be transformed into a
                 //   hashmap.
-                // - one to get each chunk's metadata (id, previous, next, type) from the
-                //   database with a `SELECT`, and then use the hashmap to get the number of
-                //   events.
+                // - one to get each chunk's metadata (id, previous, next, type)
+                //   from the database with a `SELECT`, and then use the hashmap
+                //   to get the number of events.
                 //
                 // This strategy minimizes the number of queries to the
                 // database, and keeps them super simple, while doing a bit more
@@ -1530,14 +1531,17 @@ impl EventCacheStore for SqliteEventCacheStore {
                 self.write()
                     .await?
                     .with_transaction(move |txn| {
-                        // Delete linked chunks for the room and pinned-events caches.
+                        // Delete linked chunks for the room and pinned-events caches, and
+                        // for the sent events.
                         {
                             let mut delete =
                                 txn.prepare("DELETE FROM linked_chunks WHERE linked_chunk_id = ?")?;
 
-                            for linked_chunk_id in
-                                [LinkedChunkId::Room(&room_id), LinkedChunkId::PinnedEvents(&room_id)]
-                            {
+                            for linked_chunk_id in [
+                                LinkedChunkId::Room(&room_id),
+                                LinkedChunkId::PinnedEvents(&room_id),
+                                LinkedChunkId::Sent(&room_id),
+                            ] {
                                 let linked_chunk_id = encryption.encode_linked_chunk(keys::LINKED_CHUNKS, &linked_chunk_id);
 
                                 // Remove all the chunks about the current

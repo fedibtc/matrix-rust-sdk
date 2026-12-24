@@ -656,10 +656,8 @@ impl<P: RoomDataProvider> TimelineController<P> {
 
         // Assume the redaction will work; we'll re-add the reaction if it
         // didn't.
-        let Some(annotated_event_id) =
-            item.as_remote().map(|event_item| event_item.event_id.clone())
-        else {
-            warn!("remote reaction to remote event, but the associated item isn't remote");
+        let Some(annotated_event_id) = item.event_id().map(ToOwned::to_owned) else {
+            warn!("sent reaction, but the associated item isn't sent");
             return Ok(false);
         };
 
@@ -779,6 +777,52 @@ impl<P: RoomDataProvider> TimelineController<P> {
         state
             .handle_remote_aggregations(diffs, origin, &self.room_data_provider, &self.settings)
             .await
+    }
+
+    /// Handle the events our user has sent, that neither a sync nor a
+    /// pagination has brought yet.
+    ///
+    /// The ones that are already in the timeline are ignored.
+    pub(super) async fn handle_sent_events(&self, events: Vec<TimelineEvent>) {
+        let mut state = self.state.write().await;
+        state.handle_sent_events(events, &self.room_data_provider, &self.settings).await;
+    }
+
+    /// Remove the events our user has sent for which `predicate` returns
+    /// `true`, unless a sync or a pagination has brought them.
+    pub(super) async fn remove_sent_events(&self, predicate: impl Fn(&EventId) -> bool) {
+        let mut state = self.state.write().await;
+        let mut txn = state.transaction();
+
+        let mut removed_item = false;
+
+        while let Some((idx, _)) = rfind_event_item(&txn.items, |item| {
+            item.as_local().and_then(|local| local.event_id()).is_some_and(&predicate)
+        }) {
+            txn.items.remove(idx);
+            removed_item = true;
+        }
+
+        for aggregation_id in txn.meta.aggregations.sent_aggregations() {
+            if let TimelineEventItemId::EventId(event_id) = &aggregation_id
+                && predicate(event_id)
+                && let Err(err) =
+                    txn.meta.aggregations.try_remove_aggregation(&aggregation_id, &mut txn.items)
+            {
+                warn!("error when removing a sent aggregation: {err}");
+            }
+        }
+
+        if removed_item {
+            // A read marker or a date divider may have been inserted before the
+            // items. Ensure both are up to date.
+            let mut adjuster = DateDividerAdjuster::new(self.settings.date_divider_mode.clone());
+            adjuster.run(&mut txn.items, &mut txn.meta);
+
+            txn.meta.update_read_marker(&mut txn.items);
+        }
+
+        txn.commit();
     }
 
     /// Handle an update of the thread summary of a single event that is a
@@ -1007,9 +1051,14 @@ impl<P: RoomDataProvider> TimelineController<P> {
             return;
         };
 
-        // The event was already marked as sent, that's a broken state, let's
-        // emit an error but also override to the given sent state.
-        if let EventSendState::Sent { event_id: existing_event_id } = &local_item.send_state {
+        // The event was already marked as sent.
+        //
+        // It's fine if it has been sent while the timeline was being created:
+        // see `Self::handle_sent_events`. Otherwise, that's a broken state,
+        // let's emit an error but also override to the given sent state.
+        if let EventSendState::Sent { event_id: existing_event_id } = &local_item.send_state
+            && Some(existing_event_id.as_ref()) != new_event_id
+        {
             error!(?existing_event_id, ?new_event_id, "Local echo already marked as sent");
         }
 
@@ -1304,7 +1353,21 @@ impl<P: RoomDataProvider> TimelineController<P> {
     }
 
     /// Handle a room send update that's a new local echo.
+    ///
+    /// It does nothing if the timeline already has the event. It happens when
+    /// the event has been sent, or added, while the timeline was being created.
     pub(crate) async fn handle_local_echo(&self, echo: LocalEcho) {
+        if self
+            .state
+            .write()
+            .await
+            .transaction()
+            .has_event(&TimelineEventItemId::TransactionId(echo.transaction_id.clone()))
+        {
+            trace!("The timeline already has this local echo");
+            return;
+        }
+
         match echo.content {
             LocalEchoContent::Event { serialized_event, send_handle, send_error } => {
                 let content = match serialized_event.deserialize() {
@@ -1372,6 +1435,11 @@ impl<P: RoomDataProvider> TimelineController<P> {
         let mut tr = state.transaction();
 
         let target = TimelineEventItemId::TransactionId(applies_to);
+
+        // The target may have been sent in the meantime.
+        let target = rfind_event_by_item_id(&tr.items, &target)
+            .map(|(_, item)| item.identifier())
+            .unwrap_or(target);
 
         let reaction_txn_id = send_handle.transaction_id().to_owned();
         let aggregation = Aggregation::new_local(
@@ -1692,11 +1760,6 @@ impl TimelineController {
         let state_guard = self.state.write().await;
         let (index, item) = rfind_event_by_id(&state_guard.items, event_id)
             .ok_or(Error::EventNotInTimeline(TimelineEventItemId::EventId(event_id.to_owned())))?;
-        let remote_item = item
-            .as_remote()
-            .ok_or(Error::EventNotInTimeline(TimelineEventItemId::EventId(event_id.to_owned())))?
-            .clone();
-
         let TimelineItemContent::MsgLike(msglike) = item.content().clone() else {
             debug!("Event is not a message");
             return Ok(());
@@ -1731,7 +1794,7 @@ impl TimelineController {
         // We need to be sure to have the latest position of the event as it
         // might have changed while waiting for the request.
         let mut state = self.state.write().await;
-        let (index, item) = rfind_event_by_id(&state.items, &remote_item.event_id)
+        let (index, item) = rfind_event_by_id(&state.items, event_id)
             .ok_or(Error::EventNotInTimeline(TimelineEventItemId::EventId(event_id.to_owned())))?;
 
         // Check the state of the event again, it might have been redacted while

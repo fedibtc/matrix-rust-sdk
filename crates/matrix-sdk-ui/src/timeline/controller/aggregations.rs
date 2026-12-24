@@ -182,6 +182,10 @@ pub(crate) struct Aggregation {
 
     /// Lets one of our local echoes be aborted while it's still pending.
     pub send_handle: Option<SendHandle>,
+
+    /// The transaction ID of an event that was already sent when it was added
+    /// to the timeline, to recognize its local echo.
+    pub sent_transaction_id: Option<OwnedTransactionId>,
 }
 
 /// Get the poll state from a given [`TimelineItemContent`].
@@ -241,7 +245,7 @@ fn rtc_notification_declinations_from_item<'a>(
 impl Aggregation {
     /// Create an aggregation received from the server.
     pub fn new(own_id: TimelineEventItemId, kind: AggregationKind) -> Self {
-        Self { kind, own_id, send_state: None, send_handle: None }
+        Self { kind, own_id, send_state: None, send_handle: None, sent_transaction_id: None }
     }
 
     /// Create an aggregation for one of our local echoes.
@@ -255,6 +259,23 @@ impl Aggregation {
             own_id,
             send_state: Some(EventSendState::NotSentYet { progress: None }),
             send_handle,
+            sent_transaction_id: None,
+        }
+    }
+
+    /// Create an aggregation for one of our events that has been sent, but that
+    /// neither a sync nor a pagination has brought yet.
+    pub fn new_sent(
+        event_id: OwnedEventId,
+        transaction_id: OwnedTransactionId,
+        kind: AggregationKind,
+    ) -> Self {
+        Self {
+            kind,
+            own_id: TimelineEventItemId::EventId(event_id.clone()),
+            send_state: Some(EventSendState::Sent { event_id }),
+            send_handle: None,
+            sent_transaction_id: Some(transaction_id),
         }
     }
 
@@ -614,8 +635,8 @@ impl Aggregations {
         // related_events, in chronological order:
         //
         // 1. The local echo with a transaction ID.
-        // 2. The local echo with the event ID returned by the server after sending the
-        //    event.
+        // 2. The local echo with the event ID returned by the server after
+        //    sending the event.
         // 3. The remote echo received via sync.
         //
         // The transition from states 1 to 2 is handled in
@@ -645,10 +666,10 @@ impl Aggregations {
         aggregation_id: &TimelineEventItemId,
         items: &mut ObservableItemsTransaction<'_>,
     ) -> Result<bool, AggregationError> {
-        let Some(found) = self.inverted_map.get(aggregation_id) else { return Ok(false) };
+        let Some(found) = self.inverted_map.remove(aggregation_id) else { return Ok(false) };
 
         // Find and remove the aggregation in the other mapping.
-        let aggregation = if let Some(aggregations) = self.related_events.get_mut(found) {
+        let aggregation = if let Some(aggregations) = self.related_events.get_mut(&found) {
             let removed =
                 aggregations.iter().position(|agg| agg.own_id == *aggregation_id).map(|idx| {
                     let removed = aggregations.remove(idx);
@@ -665,7 +686,7 @@ impl Aggregations {
             // If this was the last aggregation, remove the entry in the
             // `related_events` mapping.
             if aggregations.is_empty() {
-                self.related_events.remove(found);
+                self.related_events.remove(&found);
             }
 
             removed
@@ -685,7 +706,7 @@ impl Aggregations {
             return Ok(true);
         }
 
-        if let Some((item_pos, item)) = rfind_event_by_item_id(items, found) {
+        if let Some((item_pos, item)) = rfind_event_by_item_id(items, &found) {
             let mut cowed = Cow::Borrowed(&*item);
             match aggregation.unapply(&mut cowed) {
                 ApplyAggregationResult::UpdatedItem => {
@@ -696,7 +717,7 @@ impl Aggregations {
                     if let AggregationKind::Reaction { key, sender, .. } = &aggregation.kind
                         && let Some(previous) = self
                             .related_events
-                            .get(found)
+                            .get(&found)
                             .and_then(|aggregations| latest_reaction(aggregations, key, sender))
                         && let AggregationKind::Reaction { timestamp, .. } = previous.kind
                     {
@@ -720,7 +741,7 @@ impl Aggregations {
                     // still applies.
                     let resolved = self
                         .related_events
-                        .get(found)
+                        .get(&found)
                         .is_some_and(|aggregations| resolve_edits(aggregations, items, &mut cowed));
                     // Otherwise nothing is pending anymore: put back what our
                     // edits replaced.
@@ -849,12 +870,16 @@ impl Aggregations {
     ) -> bool {
         let from = TimelineEventItemId::TransactionId(txn_id);
 
-        let Some(target) = self.inverted_map.get(&from).cloned() else {
-            return false;
-        };
-
         let sent_event_id =
             as_variant!(&send_state, EventSendState::Sent { event_id } => event_id.clone());
+
+        let Some(target) = self.inverted_map.get(&from).cloned() else {
+            // There is nothing to do if the event was already sent when it was
+            // added to the timeline.
+            return sent_event_id.is_some_and(|event_id| {
+                self.inverted_map.contains_key(&TimelineEventItemId::EventId(event_id))
+            });
+        };
 
         if let Some(event_id) = &sent_event_id {
             let to = TimelineEventItemId::EventId(event_id.clone());
@@ -956,6 +981,28 @@ impl Aggregations {
         find_item_and_apply_aggregation(self, items, &target, updated, rules);
 
         true
+    }
+
+    /// Returns the IDs of our aggregations that have been sent, but that
+    /// neither a sync nor a pagination has brought yet.
+    pub fn sent_aggregations(&self) -> Vec<TimelineEventItemId> {
+        self.related_events
+            .values()
+            .flatten()
+            .filter(|agg| matches!(agg.send_state, Some(EventSendState::Sent { .. })))
+            .map(|agg| agg.own_id.clone())
+            .collect()
+    }
+
+    /// Whether one of our aggregations has been sent, or is being sent, with
+    /// this transaction ID.
+    pub fn has_transaction(&self, txn_id: &TransactionId) -> bool {
+        self.inverted_map.contains_key(&TimelineEventItemId::TransactionId(txn_id.to_owned()))
+            || self
+                .related_events
+                .values()
+                .flatten()
+                .any(|agg| agg.sent_transaction_id.as_deref() == Some(txn_id))
     }
 
     /// Returns the id of the event this aggregation relates to, if it's a known

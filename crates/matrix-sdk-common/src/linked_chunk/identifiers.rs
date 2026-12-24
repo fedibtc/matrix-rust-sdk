@@ -28,6 +28,9 @@ pub enum LinkedChunkId<'a> {
     PinnedEvents(&'a RoomId),
     /// An event-focused timeline (e.g., for permalinks).
     EventFocused(&'a RoomId, &'a EventId),
+    /// The events our user has sent in a room, that no sync and no pagination
+    /// has brought yet.
+    Sent(&'a RoomId),
 }
 
 impl fmt::Display for LinkedChunkId<'_> {
@@ -43,6 +46,9 @@ impl fmt::Display for LinkedChunkId<'_> {
             Self::EventFocused(room_id, event_id) => {
                 write!(f, "{room_id}:event_focused:{event_id}")
             }
+            Self::Sent(room_id) => {
+                write!(f, "{room_id}:sent")
+            }
         }
     }
 }
@@ -56,6 +62,7 @@ impl LinkedChunkId<'_> {
             LinkedChunkId::EventFocused(room_id, event_id) => {
                 format!("event_focused:{room_id}:{event_id}")
             }
+            LinkedChunkId::Sent(room_id) => format!("sent:{room_id}"),
         }
     }
 
@@ -64,7 +71,8 @@ impl LinkedChunkId<'_> {
             Self::Room(room_id)
             | Self::Thread(room_id, ..)
             | Self::PinnedEvents(room_id, ..)
-            | Self::EventFocused(room_id, ..) => room_id,
+            | Self::EventFocused(room_id, ..)
+            | Self::Sent(room_id) => room_id,
         }
     }
 
@@ -80,6 +88,7 @@ impl LinkedChunkId<'_> {
             LinkedChunkId::EventFocused(room_id, event_id) => {
                 OwnedLinkedChunkId::EventFocused((*room_id).to_owned(), (*event_id).to_owned())
             }
+            LinkedChunkId::Sent(room_id) => OwnedLinkedChunkId::Sent((*room_id).to_owned()),
         }
     }
 }
@@ -101,6 +110,7 @@ impl PartialEq<&OwnedLinkedChunkId> for LinkedChunkId<'_> {
             (LinkedChunkId::EventFocused(r, ev), OwnedLinkedChunkId::EventFocused(r2, ev2)) => {
                 r == r2 && ev == ev2
             }
+            (LinkedChunkId::Sent(a), OwnedLinkedChunkId::Sent(b)) => *a == b,
             _ => false,
         }
     }
@@ -119,6 +129,7 @@ pub enum OwnedLinkedChunkId {
     Thread(OwnedRoomId, OwnedEventId),
     PinnedEvents(OwnedRoomId),
     EventFocused(OwnedRoomId, OwnedEventId),
+    Sent(OwnedRoomId),
 }
 
 impl fmt::Display for OwnedLinkedChunkId {
@@ -140,6 +151,7 @@ impl OwnedLinkedChunkId {
             OwnedLinkedChunkId::EventFocused(room_id, event_id) => {
                 LinkedChunkId::EventFocused(room_id.as_ref(), event_id.as_ref())
             }
+            OwnedLinkedChunkId::Sent(room_id) => LinkedChunkId::Sent(room_id.as_ref()),
         }
     }
 
@@ -148,7 +160,8 @@ impl OwnedLinkedChunkId {
             OwnedLinkedChunkId::Room(room_id)
             | OwnedLinkedChunkId::Thread(room_id, ..)
             | OwnedLinkedChunkId::PinnedEvents(room_id, ..)
-            | OwnedLinkedChunkId::EventFocused(room_id, ..) => room_id,
+            | OwnedLinkedChunkId::EventFocused(room_id, ..)
+            | OwnedLinkedChunkId::Sent(room_id) => room_id,
         }
     }
 }
@@ -177,6 +190,7 @@ mod tests {
             LinkedChunkId::EventFocused(room_id!("!r"), event_id!("$e")).to_string(),
             "!r:event_focused:$e"
         );
+        assert_eq!(LinkedChunkId::Sent(room_id!("!r")).to_string(), "!r:sent");
     }
 
     #[test]
@@ -193,6 +207,10 @@ mod tests {
         assert_eq!(
             LinkedChunkId::EventFocused(room_id!("!r"), event_id!("$e")).storage_key().as_ref(),
             "event_focused:!r:$e".as_bytes()
+        );
+        assert_eq!(
+            LinkedChunkId::Sent(room_id!("!r")).storage_key().as_ref(),
+            "sent:!r".as_bytes()
         );
     }
 
@@ -239,5 +257,10 @@ mod tests {
             LinkedChunkId::EventFocused(room_id!("!r0"), event_id!("$e0"))
                 != LinkedChunkId::EventFocused(room_id!("!r0"), event_id!("$e1"))
         );
+
+        // Sent.
+        assert!(LinkedChunkId::Sent(room_id!("!r0")) == LinkedChunkId::Sent(room_id!("!r0")));
+        assert!(LinkedChunkId::Sent(room_id!("!r0")) != LinkedChunkId::Sent(room_id!("!r1")));
+        assert!(LinkedChunkId::Sent(room_id!("!r0")) != LinkedChunkId::Room(room_id!("!r0")));
     }
 }

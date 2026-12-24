@@ -97,6 +97,32 @@ impl<P: RoomDataProvider> TimelineState<P> {
         transaction.commit();
     }
 
+    /// Handle the events our user has sent, that neither a sync nor a
+    /// pagination has brought yet.
+    pub(super) async fn handle_sent_events(
+        &mut self,
+        events: Vec<TimelineEvent>,
+        room_data: &P,
+        settings: &TimelineSettings,
+    ) {
+        if events.is_empty() {
+            return;
+        }
+
+        let mut transaction = self.transaction();
+        let mut date_divider_adjuster =
+            DateDividerAdjuster::new(settings.date_divider_mode.clone());
+
+        for event in events {
+            transaction
+                .handle_sent_event(event, room_data, settings, &mut date_divider_adjuster)
+                .await;
+        }
+
+        transaction.adjust_date_dividers(date_divider_adjuster);
+        transaction.commit();
+    }
+
     /// Handle remote aggregations on events as [`VectorDiff`]s.
     pub(super) async fn handle_remote_aggregations(
         &mut self,
@@ -196,7 +222,7 @@ impl<P: RoomDataProvider> TimelineState<P> {
             read_receipts: Default::default(),
             // An event sent by ourselves is never matched against push rules.
             is_highlighted: false,
-            flow: Flow::Local { txn_id, send_handle },
+            flow: Flow::Local { txn_id, send_handle, sent_event_id: None },
             should_add_new_items,
         };
 

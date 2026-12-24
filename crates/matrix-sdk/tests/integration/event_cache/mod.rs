@@ -39,6 +39,7 @@ use strass::assert_let;
 use tokio::{spawn, sync::broadcast, task::yield_now, time::sleep};
 
 mod read_receipts;
+mod sent_events;
 mod threads;
 
 macro_rules! assert_event_id {
@@ -573,7 +574,8 @@ async fn test_reset_while_backpaginating() {
     // So events have to happen in this order:
     //
     // - the backpagination request is sent, with a prev-batch A
-    // - the sync endpoint returns _after_ the backpagination started, before the
+    // - the sync endpoint returns _after_ the backpagination started, before
+    //   the
     // backpagination ends
     // - the backpagination ends, with a prev-batch token that's now stale.
     //
@@ -898,8 +900,9 @@ async fn test_backpaginate_with_no_initial_events() {
     // - We don't have a prev-batch token to start with, so the first
     //   back-pagination doesn't start before DEFAULT_WAIT_FOR_TOKEN_DURATION
     //   seconds.
-    // - While the back-pagination is actually running, we need a sync adding events
-    //   to happen (after DEFAULT_WAIT_FOR_TOKEN_DURATION + 500 milliseconds).
+    // - While the back-pagination is actually running, we need a sync adding
+    //   events to happen (after DEFAULT_WAIT_FOR_TOKEN_DURATION + 500
+    //   milliseconds).
     // - The back-pagination finishes after this sync (after
     //   DEFAULT_WAIT_FOR_TOKEN_DURATION + 1 seconds).
 
@@ -2107,10 +2110,10 @@ async fn test_deduplication() {
 
     // What should we see?
     //
-    // - On `updates_stream`: 2 events from the loaded chunk #1 must be removed, and
-    //   6 events must be added inserted (!); indeed, 4 are removed and re-inserted
-    //   at the back, plus 2 events are newly inserted at the back, so 6 are
-    //   inserted,
+    // - On `updates_stream`: 2 events from the loaded chunk #1 must be removed,
+    //   and 6 events must be added inserted (!); indeed, 4 are removed and
+    //   re-inserted at the back, plus 2 events are newly inserted at the back,
+    //   so 6 are inserted,
     // - On the store, 2 events must be removed from chunk #0
     //
     // First off, let's check `updates_stream`.
@@ -2816,15 +2819,13 @@ async fn test_sequential_backpagination_after_concurrent() {
 }
 
 #[async_test]
-async fn test_send_queue_does_insert_event_in_the_event_cache() {
+async fn test_event_cache_remembers_event_from_the_send_queue() {
     let server = MatrixMockServer::new().await;
     let client = server.client_builder().build().await;
 
     let room_id = room_id!("!omelette:fromage.fr");
     let f = EventFactory::new().room(room_id).sender(user_id!("@a:b.c"));
 
-    // Inject a first event via the sync so that the Event Cache is _not_ empty,
-    // and the Send Queue can insert its event inside the Event Cache.
     let room = server
         .sync_room(
             &client,
@@ -2838,7 +2839,7 @@ async fn test_send_queue_does_insert_event_in_the_event_cache() {
 
     let (room_event_cache, _drop_handles) =
         client.event_cache().unwrap().room(room_id).await.unwrap();
-    let (events, mut room_stream) = room_event_cache.subscribe().await.unwrap();
+    let (events, room_stream) = room_event_cache.subscribe().await.unwrap();
 
     assert_eq!(events.len(), 1);
     assert!(room_stream.is_empty());
@@ -2852,23 +2853,23 @@ async fn test_send_queue_does_insert_event_in_the_event_cache() {
         .await
         .unwrap();
 
-    // Tadaaa, the event is inserted in the Event Cache, by-passing the sync.
-    assert_matches!(
-        room_stream.recv().await,
-        Ok(RoomEventCacheUpdate::UpdateTimelineEvents(TimelineVectorDiffs { diffs, .. })) => {
-            assert_eq!(diffs.len(), 1);
-            // The event is received via the Send Queue!
-            assert_let!(VectorDiff::Append { values } = &diffs[0]);
-            assert_eq!(values.len(), 1);
-            assert_eq!(values[0].event_id(), Some(event_id_2));
-        }
-    );
+    // Give time to the Send Queue to send the message.
+    sleep(Duration::from_secs(1)).await;
 
+    // The event isn't part of the events of the room: only the server knows its
+    // position.
     assert!(room_stream.is_empty());
+
+    // Tadaaa, but the Event Cache remembers it, by-passing the sync.
+    let (events, sent_events) = room_event_cache.events_with_sent_events().await.unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].event_id(), Some(event_id!("$1")));
+    assert_eq!(sent_events.len(), 1);
+    assert_eq!(sent_events[0].event_id(), Some(event_id_2));
 }
 
 #[async_test]
-async fn test_send_queue_does_not_insert_event_in_the_event_cache_if_room_is_empty() {
+async fn test_event_cache_remembers_event_from_the_send_queue_if_room_is_empty() {
     let server = MatrixMockServer::new().await;
     let client = server.client_builder().build().await;
 
@@ -2895,6 +2896,11 @@ async fn test_send_queue_does_not_insert_event_in_the_event_cache_if_room_is_emp
     sleep(Duration::from_secs(1)).await;
 
     assert!(room_stream.is_empty());
+
+    let (events, sent_events) = room_event_cache.events_with_sent_events().await.unwrap();
+    assert!(events.is_empty());
+    assert_eq!(sent_events.len(), 1);
+    assert_eq!(sent_events[0].event_id(), Some(event_id!("$1")));
 }
 
 #[async_test]
@@ -2993,8 +2999,8 @@ async fn test_order_tracker_is_reset_when_cross_process_is_dirty() {
     //
     // - process A syncs 2 events,
     // - process B syncs a gap + 1 event (to ensure process A won't be able to
-    //   retrieve an event if something went wrong): it is dirty, it will reload, no
-    //   problem,
+    //   retrieve an event if something went wrong): it is dirty, it will
+    //   reload, no problem,
     // - process B syncs a gap + 1 event again: it is not dirty, no problem.
     // - process A is syncs 3 events: it is dirty, it will reload, but if the
     //   `OrderTracker` is not reset correctly, it will panic.
