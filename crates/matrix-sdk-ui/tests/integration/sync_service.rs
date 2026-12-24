@@ -18,13 +18,20 @@ use std::{
 };
 
 use assert_matches::assert_matches;
-use matrix_sdk::{assert_next_matches_with_timeout, test_utils::mocks::MatrixMockServer};
+use matrix_sdk::{
+    Client, assert_next_matches_with_timeout,
+    ruma::api::client::{session::login, uiaa::UserIdentifier},
+    test_utils::mocks::MatrixMockServer,
+};
 use matrix_sdk_test::async_test;
 use matrix_sdk_ui::sync_service::{State, SyncService};
 use ruma::presence::PresenceState;
 use serde_json::json;
 use stream_assert::{assert_next_matches, assert_pending};
-use wiremock::{Match as _, Mock, MockGuard, MockServer, Request, ResponseTemplate};
+use wiremock::{
+    Match as _, Mock, MockGuard, MockServer, Request, ResponseTemplate,
+    matchers::{method, path},
+};
 
 use crate::sliding_sync::{
     PartialSlidingSyncRequest, SlidingSyncMatcher, assert_sliding_sync_presence_for_conn_ids,
@@ -317,4 +324,72 @@ async fn test_sync_service_offline_mode_restarting() {
 
     assert_next_matches_with_timeout!(states, 2000, State::Running);
     assert_next_matches_with_timeout!(states, 2000, State::Offline);
+}
+
+/// A client that logs in again when the server doesn't know its session, on a
+/// server that refuses this login once.
+async fn client_with_refused_login(server: &MatrixMockServer) -> Client {
+    let client =
+        server.client_builder().on_builder(|builder| builder.handle_refresh_tokens()).build().await;
+    client
+        .matrix_auth()
+        .set_session_reauth_callback(|meta| async move {
+            let password =
+                login::v3::Password::new(UserIdentifier::from(&meta.user_id), "wordpass".to_owned());
+            Ok::<_, std::io::Error>(login::v3::Request::new(login::v3::LoginInfo::Password(
+                password,
+            )))
+        })
+        .unwrap();
+
+    Mock::given(method("POST"))
+        .and(path("/_matrix/client/v3/login"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(json!({
+            "errcode": "M_USER_DEACTIVATED",
+            "error": "This account has been deactivated",
+        })))
+        .expect(1)
+        .mount(server)
+        .await;
+
+    client
+}
+
+#[async_test]
+async fn test_sync_service_offline_mode_not_entered_when_login_is_refused() {
+    let mock_server = MatrixMockServer::new().await;
+    let client = client_with_refused_login(&mock_server).await;
+
+    let sync_service = SyncService::builder(client).with_offline_mode().build().await.unwrap();
+    let mut states = sync_service.state();
+
+    mock_server.mock_sliding_sync().error_unknown_token(false).expect(1..).mount().await;
+    mock_server.mock_versions().ok().expect(0).mount().await;
+
+    sync_service.start().await;
+    assert_next_matches!(states, State::Running);
+    assert_next_matches_with_timeout!(states, 2000, State::Error(_));
+
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_pending!(states);
+}
+
+#[async_test]
+async fn test_sync_service_offline_mode_ends_when_login_is_refused() {
+    let mock_server = MatrixMockServer::new().await;
+    let client = client_with_refused_login(&mock_server).await;
+
+    let sync_service = SyncService::builder(client).with_offline_mode().build().await.unwrap();
+    let mut states = sync_service.state();
+
+    mock_server.mock_sliding_sync().error500().expect(1..).mount().await;
+    mock_server.mock_versions().error_unknown_token(false).expect(1).mount().await;
+
+    sync_service.start().await;
+    assert_next_matches!(states, State::Running);
+    assert_next_matches_with_timeout!(states, 10_000, State::Offline);
+    assert_next_matches_with_timeout!(states, 2000, State::Error(_));
+
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_pending!(states);
 }

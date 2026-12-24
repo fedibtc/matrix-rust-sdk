@@ -205,6 +205,12 @@ Each entry says why Fedi needs the patch, what it changes, and when it can be dr
 - **Change:** waits 1 second instead of 100 milliseconds after a failed check.
 - **Drop when:** the base includes upstream `f5098a9f6`, from which this was picked. That base also has `ebdf4c648`, which sends the check without an access token. Synapse can let browsers cache that response, and a cached answer makes the sync service believe that it is online: it then syncs, fails and starts over without a pause. Before you move the base, make this check skip the browser's cache (`no-store`) on wasm.
 
+### Stop syncing when the login is refused
+
+- **Why:** when the homeserver refused the session and the new login of the reauthentication callback, for example because the account was deactivated, the sync service went into offline mode. Its check for `/versions` carries the access token, so each check was refused too and sent another refresh and another login: once a second, without end.
+- **Change:** the sync service ends with `State::Error` when a sync or a check in offline mode fails because the session was refused. The app decides when to start it again. Network errors and server errors still lead to offline mode. Adds `HttpError::is_session_rejected`.
+- **Drop when:** upstream has a way to log in again, and ends the sync when that is refused. Its `2f0114f97` ends the sync only for a plain `M_UNKNOWN_TOKEN`, and not during a check in offline mode.
+
 ### An answered invite doesn't come back
 
 - **Why:** the server can answer a sync before it handles a join, and that answer can arrive after the join has finished. The room then went back to being an invite until the next answer. In that time, messages and calls were refused, a message already waiting to be sent got stuck, and the stored members were lost. A declined invite could come back the same way.

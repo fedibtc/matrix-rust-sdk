@@ -133,6 +133,19 @@ impl HttpError {
         }
     }
 
+    /// Whether the homeserver refused the session of this client, and also a
+    /// new login if there is a session reauthentication callback.
+    ///
+    /// Trying again right away won't help. It can help later, as any answer of
+    /// the homeserver other than a server error counts, a rate limit too.
+    pub fn is_session_rejected(&self) -> bool {
+        match self {
+            Self::RefreshToken(error) => error.is_session_rejected(),
+            Self::Cached(inner) => inner.is_session_rejected(),
+            _ => matches!(self.client_api_error_kind(), Some(ErrorKind::UnknownToken(_))),
+        }
+    }
+
     /// Try to destructure the error into a user-interactive auth info.
     ///
     /// Some requests require user-interactive auth, doing such a request will

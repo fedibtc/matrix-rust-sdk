@@ -32,7 +32,7 @@ use futures_util::{
     future::{Either, select},
 };
 use matrix_sdk::{
-    Client,
+    Client, HttpError,
     config::RequestConfig,
     executor::{JoinHandle, spawn},
     sleep::sleep,
@@ -89,6 +89,9 @@ pub enum State {
     /// Once the [`SyncService`] receives a 200 response from the
     /// `/_matrix/client/versions` endpoint, it will go back into the
     /// [`State::Running`] mode and attempt to sync again.
+    ///
+    /// If the server refuses the session, during a sync or during such a check,
+    /// the [`SyncService`] will go into the [`State::Error`] mode instead.
     ///
     /// Calling [`SyncService::start()`] while in this state will abort the
     /// `/_matrix/client/versions` checks and attempt to sync immediately.
@@ -154,7 +157,8 @@ impl SyncTaskSupervisor {
     ///    availability.
     ///
     /// If the `/_matrix/client/versions` request succeeds, the function exits
-    /// without a termination report. If we receive a [`TerminationReport`] from
+    /// without a termination report. If the server refuses the session, it
+    /// returns a report with that error, as syncing would fail too. If we receive a [`TerminationReport`] from
     /// the user, we exit immediately and return the termination report.
     async fn offline_check(
         client: &Client,
@@ -206,7 +210,10 @@ impl SyncTaskSupervisor {
                 // Still, as a precaution, we're going to sleep here for a while
                 // in the Error case.
                 match client.fetch_server_versions(Some(request_config)).await {
-                    Ok(_) => break,
+                    Ok(_) => break None,
+                    Err(error) if error.is_session_rejected() => {
+                        break Some(TerminationReport::session_rejected(error));
+                    }
                     Err(_) => sleep(OFFLINE_MODE_SLEEP_TIME).await,
                 }
             }
@@ -219,7 +226,7 @@ impl SyncTaskSupervisor {
 
         let report = match maybe_termination_report {
             Either::Left((termination_report, _)) => Some(termination_report),
-            Either::Right((_, _)) => None,
+            Either::Right((session_rejected, _)) => session_rejected,
         };
 
         info!("Exiting offline mode: {report:?}");
@@ -319,8 +326,10 @@ impl SyncTaskSupervisor {
                     error!("when awaiting encryption sync: {err:#}");
                 }
 
+                let is_session_rejected = report.is_session_rejected();
+
                 if let Some(error) = report.error {
-                    if offline_mode {
+                    if offline_mode && !is_session_rejected {
                         state.set(State::Offline);
 
                         let client = room_list_service.client();
@@ -751,6 +760,30 @@ impl TerminationReport {
         Self { origin: TerminationOrigin::Supervisor, error: None }
     }
 
+    /// Create a new [`TerminationReport`] with `origin` set to
+    /// [`TerminationOrigin::Supervisor`] and `error` set to
+    /// [`Error::SessionRejected`].
+    fn session_rejected(error: HttpError) -> Self {
+        Self {
+            origin: TerminationOrigin::Supervisor,
+            error: Some(Error::SessionRejected(error)),
+        }
+    }
+
+    /// Check whether the termination is due to the homeserver refusing the
+    /// session.
+    fn is_session_rejected(&self) -> bool {
+        match &self.error {
+            Some(Error::RoomList(room_list_service::Error::SlidingSync(
+                matrix_sdk::Error::Http(error),
+            )))
+            | Some(Error::EncryptionSync(encryption_sync_service::Error::SlidingSync(
+                matrix_sdk::Error::Http(error),
+            ))) => error.is_session_rejected(),
+            _ => false,
+        }
+    }
+
     /// Check whether the termination is due to an expired sliding sync session.
     fn has_expired(&self) -> bool {
         match &self.error {
@@ -907,6 +940,11 @@ pub enum Error {
     /// An error received from the `EncryptionSyncService` API.
     #[error(transparent)]
     EncryptionSync(#[from] encryption_sync_service::Error),
+
+    /// The homeserver refused the session while the [`SyncService`] was in
+    /// offline mode.
+    #[error("the homeserver refused the session: {0}")]
+    SessionRejected(HttpError),
 
     /// An error had occurred in the sync task supervisor, likely due to a bug.
     #[error("the supervisor channel has run into an unexpected error")]
