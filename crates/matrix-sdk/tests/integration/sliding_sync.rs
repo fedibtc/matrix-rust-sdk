@@ -4,10 +4,10 @@ use matrix_sdk::{
     Client, RoomState, SlidingSync, SlidingSyncList, SlidingSyncMode, assert_let_timeout,
     send_queue::RoomSendQueueUpdate, test_utils::mocks::MatrixMockServer,
 };
+#[cfg(feature = "e2e-encryption")]
+use matrix_sdk_common::cross_process_lock::CrossProcessLockConfig;
 use matrix_sdk_test::async_test;
-use ruma::{
-    RoomId, UserId, event_id, events::room::message::RoomMessageEventContent, room_id, user_id,
-};
+use ruma::{RoomId, UserId, event_id, events::room::message::RoomMessageEventContent, room_id};
 use serde_json::{Value, json};
 use tokio::{task::JoinHandle, time::sleep};
 use wiremock::ResponseTemplate;
@@ -190,5 +190,61 @@ async fn test_new_invite_counts_when_its_sync_started_before_the_last_one_was_de
     room.leave().await.unwrap();
     slow_sync.await.unwrap();
 
+    assert_eq!(client.get_room(room_id).unwrap().state(), RoomState::Invited);
+}
+
+#[async_test]
+async fn test_new_invite_counts_when_it_comes_before_the_last_one_is_declined() {
+    let server = MatrixMockServer::new().await;
+    let room_id = room_id!("!room:example.org");
+    let (client, sliding_sync) = invited_client(&server, room_id).await;
+    let own_user_id = client.user_id().unwrap();
+    let room = client.get_room(room_id).unwrap();
+
+    // The new invite comes while the response to the leave is on its way.
+    server
+        .mock_room_leave()
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(500))
+                .set_body_json(json!({})),
+        )
+        .mount()
+        .await;
+    server.mock_room_forget().ok().mount().await;
+    let leave = tokio::spawn(async move { room.leave().await.unwrap() });
+    sleep(Duration::from_millis(200)).await;
+    sync(&server, &sliding_sync, response("2", room_id, invite(own_user_id, 20))).await;
+    leave.await.unwrap();
+
+    // The server sends it again, for example when the app opens the chat.
+    sync(&server, &sliding_sync, response("3", room_id, invite(own_user_id, 20))).await;
+    assert_eq!(client.get_room(room_id).unwrap().state(), RoomState::Invited);
+}
+
+// Without encryption, a notification client has no session.
+#[cfg(feature = "e2e-encryption")]
+#[async_test]
+async fn test_invite_counts_after_a_failed_join() {
+    let server = MatrixMockServer::new().await;
+    let room_id = room_id!("!room:example.org");
+    let (client, _) = invited_client(&server, room_id).await;
+    let own_user_id = client.user_id().unwrap();
+
+    server
+        .mock_room_join(room_id)
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "errcode": "M_UNKNOWN",
+            "error": "Not available",
+        })))
+        .mount()
+        .await;
+    client.get_room(room_id).unwrap().join().await.unwrap_err();
+
+    // This client has its own room store, so it needs the invite again.
+    let client =
+        client.notification_client(CrossProcessLockConfig::multi_process("test")).await.unwrap();
+    let sliding_sync = new_sliding_sync(&client).await;
+    sync(&server, &sliding_sync, response("2", room_id, invite(own_user_id, 10))).await;
     assert_eq!(client.get_room(room_id).unwrap().state(), RoomState::Invited);
 }

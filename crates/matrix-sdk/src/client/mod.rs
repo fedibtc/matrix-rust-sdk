@@ -35,9 +35,9 @@ use matrix_sdk_base::crypto::{
     vodozemac::olm,
 };
 use matrix_sdk_base::{
-    BaseClient, DmRoomDefinition, RoomInfoNotableUpdate, RoomInfoNotableUpdateReasons, RoomState,
-    RoomStateFilter, SendOutsideWasm, SessionMeta, StateStoreDataKey, StateStoreDataValue,
-    StoreError, SyncOutsideWasm, ThreadingSupport,
+    BaseClient, DmRoomDefinition, RoomInfoNotableUpdate, RoomInfoNotableUpdateReasons,
+    RoomRecencyStamp, RoomState, RoomStateFilter, SendOutsideWasm, SessionMeta, StateStoreDataKey,
+    StateStoreDataValue, StoreError, SyncOutsideWasm, ThreadingSupport,
     deserialized_responses::EncryptionInfo,
     event_cache::store::EventCacheStoreLock,
     media::store::MediaStoreLock,
@@ -1940,6 +1940,7 @@ impl Client {
     /// Prepare to join a room by ID, by getting the current details about it
     async fn prepare_join_room_by_id(&self, room_id: &RoomId) -> Option<PreJoinRoomInfo> {
         let room = self.get_room(room_id)?;
+        let invite_stamp = room.invite_stamp();
 
         let inviter = match room.invite_details().await {
             Ok(details) => details.inviter,
@@ -1956,7 +1957,7 @@ impl Client {
                 false
             });
 
-        Some(PreJoinRoomInfo { inviter, is_direct_invite })
+        Some(PreJoinRoomInfo { inviter, is_direct_invite, invite_stamp })
     }
 
     /// Finish joining a room.
@@ -1980,6 +1981,10 @@ impl Client {
         // Read before the `/join` request: a sync that lands while it is in
         // flight can already have moved the room out of the invited state.
         let mark_as_dm = pre_join_room_info.as_ref().is_some_and(|info| info.is_direct_invite);
+
+        if let Some(stamp) = pre_join_room_info.as_ref().and_then(|info| info.invite_stamp) {
+            self.base_client().remember_answered_invite(room_id, stamp);
+        }
 
         let base_room = self
             .base_client()
@@ -4362,6 +4367,8 @@ struct PreJoinRoomInfo {
     pub inviter: Option<RoomMember>,
     /// Whether we were invited to the room as a direct message.
     pub is_direct_invite: bool,
+    /// The recency stamp of the invite, if we were invited to the room.
+    pub invite_stamp: Option<RoomRecencyStamp>,
 }
 
 // The http mocking library is not supported for wasm32

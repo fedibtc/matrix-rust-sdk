@@ -41,7 +41,7 @@ use matrix_sdk_base::crypto::{
 pub use matrix_sdk_base::store::StoredThreadSubscription;
 use matrix_sdk_base::{
     ComposerDraft, DmRoomDefinition, EncryptionState, RoomInfoNotableUpdateReasons,
-    RoomMemberships, SendOutsideWasm, StateStoreDataKey, StateStoreDataValue,
+    RoomMemberships, RoomRecencyStamp, SendOutsideWasm, StateStoreDataKey, StateStoreDataValue,
     deserialized_responses::{
         RawAnySyncOrStrippedState, RawSyncOrStrippedState, SyncOrStrippedState,
     },
@@ -397,6 +397,11 @@ impl Room {
         Self { inner: room, client }
     }
 
+    /// The recency stamp of the invite to this room, if there is one.
+    pub(crate) fn invite_stamp(&self) -> Option<RoomRecencyStamp> {
+        if self.state() == RoomState::Invited { self.recency_stamp() } else { None }
+    }
+
     /// Leave this room. If the room was in [`RoomState::Invited`] state, it'll
     /// also be forgotten automatically.
     ///
@@ -418,6 +423,8 @@ impl Room {
         // If the room was in Invited state we should also forget it when
         // declining the invite.
         let should_forget = matches!(self.state(), RoomState::Invited);
+
+        let invite_stamp = self.invite_stamp();
 
         let request = leave_room::v3::Request::new(self.inner.room_id().to_owned());
         let response = self.client.send(request).await;
@@ -443,6 +450,10 @@ impl Room {
             if !ignore_error {
                 return (Err(error.into()), self);
             }
+        }
+
+        if let Some(stamp) = invite_stamp {
+            self.client.base_client().remember_answered_invite(self.room_id(), stamp);
         }
 
         if let Err(e) = self.client.base_client().room_left(self.room_id()).await {

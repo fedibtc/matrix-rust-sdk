@@ -374,10 +374,10 @@ impl SlidingSync {
                 // Only handle the room's subsection of the response, if this
                 // sliding sync was configured to do so.
                 if must_process_rooms_response {
-                    self.inner.client.base_client().remove_answered_invites(
-                        &mut sliding_sync_response.rooms,
-                        &state_store_guard,
-                    );
+                    self.inner
+                        .client
+                        .base_client()
+                        .remove_answered_invites(&mut sliding_sync_response.rooms);
 
                     response_processor
                         .handle_room_response(
