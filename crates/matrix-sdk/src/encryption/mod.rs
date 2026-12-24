@@ -33,7 +33,7 @@ use as_variant::as_variant;
 use eyeball::{SharedObservable, Subscriber};
 use futures_core::Stream;
 use futures_util::{
-    future::try_join,
+    future::{join, try_join},
     stream::{self, StreamExt},
 };
 #[cfg(feature = "experimental-send-custom-to-device")]
@@ -887,6 +887,8 @@ impl Client {
 
     #[instrument(skip_all)]
     pub(crate) async fn send_outgoing_requests(&self) -> Result<()> {
+        use matrix_sdk_base::crypto::types::requests::AnyOutgoingRequest;
+
         const MAX_CONCURRENT_REQUESTS: usize = 20;
 
         // This is needed because sometimes we need to automatically claim some
@@ -895,26 +897,38 @@ impl Client {
             warn!("Error while claiming one-time keys {:?}", e);
         }
 
-        let outgoing_requests = stream::iter(
-            self.olm_machine()
-                .await
-                .as_ref()
-                .ok_or(Error::NoOlmMachine)?
-                .outgoing_requests()
-                .await?,
-        )
-        .map(|r| self.send_outgoing_request(r));
+        let keys_upload_guard = self.locks().keys_upload_lock.lock().await;
 
-        let requests = outgoing_requests.buffer_unordered(MAX_CONCURRENT_REQUESTS);
+        let outgoing_requests = self
+            .olm_machine()
+            .await
+            .as_ref()
+            .ok_or(Error::NoOlmMachine)?
+            .outgoing_requests()
+            .await?;
 
-        requests
-            .for_each(|r| async move {
-                match r {
-                    Ok(_) => (),
-                    Err(e) => warn!(error = ?e, "Error when sending out an outgoing E2EE request"),
-                }
-            })
-            .await;
+        let (keys_uploads, other_requests): (Vec<_>, Vec<_>) = outgoing_requests
+            .into_iter()
+            .partition(|r| matches!(r.request(), AnyOutgoingRequest::KeysUpload(_)));
+
+        let send = |requests: Vec<OutgoingRequest>| {
+            stream::iter(requests)
+                .map(|r| self.send_outgoing_request(r))
+                .buffer_unordered(MAX_CONCURRENT_REQUESTS)
+                .for_each(|r| async move {
+                    if let Err(e) = r {
+                        warn!(error = ?e, "Error when sending out an outgoing E2EE request");
+                    }
+                })
+        };
+
+        // Only the key upload needs the lock, so don't hold it for the others.
+        let send_keys_uploads = async {
+            send(keys_uploads).await;
+            drop(keys_upload_guard);
+        };
+
+        join(send_keys_uploads, send(other_requests)).await;
 
         Ok(())
     }
@@ -1618,6 +1632,8 @@ impl Encryption {
     /// # anyhow::Ok(()) };
     /// ```
     pub async fn bootstrap_cross_signing(&self, auth_data: Option<AuthData>) -> Result<()> {
+        let keys_upload_guard = self.client.locks().keys_upload_lock.lock().await;
+
         let olm = self.client.olm_machine().await;
         let olm = olm.as_ref().ok_or(Error::NoOlmMachine)?;
 
@@ -1637,6 +1653,8 @@ impl Encryption {
         if let Some(req) = upload_keys_req {
             self.client.send_outgoing_request(req).await?;
         }
+        drop(keys_upload_guard);
+
         self.client.send(upload_signing_keys_req).await?;
         self.client.send(upload_signatures_req).await?;
 
@@ -1681,6 +1699,8 @@ impl Encryption {
     /// # anyhow::Ok(()) };
     /// ```
     pub async fn reset_cross_signing(&self) -> Result<Option<CrossSigningResetHandle>> {
+        let keys_upload_guard = self.client.locks().keys_upload_lock.lock().await;
+
         let olm = self.client.olm_machine().await;
         let olm = olm.as_ref().ok_or(Error::NoOlmMachine)?;
 
@@ -1700,6 +1720,7 @@ impl Encryption {
         if let Some(req) = upload_keys_req {
             self.client.send_outgoing_request(req).await?;
         }
+        drop(keys_upload_guard);
 
         if let Err(error) = self.client.send(upload_signing_keys_req.clone()).await {
             if let Ok(Some(auth_type)) = CrossSigningResetAuthType::new(&error) {
@@ -1789,13 +1810,16 @@ impl Encryption {
         &self,
         auth_data: Option<AuthData>,
     ) -> Result<()> {
-        let olm_machine = self.client.olm_machine().await;
-        let olm_machine = olm_machine.as_ref().ok_or(Error::NoOlmMachine)?;
-        let user_id = olm_machine.user_id();
+        // Don't hold on to the `OlmMachine`, `bootstrap_cross_signing()` has to
+        // get the lock for key uploads before it.
+        let user_id = {
+            let olm_machine = self.client.olm_machine().await;
+            olm_machine.as_ref().ok_or(Error::NoOlmMachine)?.user_id().to_owned()
+        };
 
         self.ensure_initial_key_query().await?;
 
-        if self.client.encryption().get_user_identity(user_id).await?.is_none() {
+        if self.client.encryption().get_user_identity(&user_id).await?.is_none() {
             self.bootstrap_cross_signing(auth_data).await?;
         }
 
@@ -2281,10 +2305,11 @@ impl Encryption {
     /// method will ensure that other devices see our own device as an
     /// end-to-end encryption enabled one.
     ///
-    /// **Warning**: Do not use this method if we're already calling
-    /// [`Client::send_outgoing_request()`]. This method is intended for
-    /// explicitly uploading the device keys before starting a sync.
+    /// This method is intended for explicitly uploading the device keys before
+    /// starting a sync.
     pub(crate) async fn ensure_device_keys_upload(&self) -> Result<()> {
+        let _keys_upload_guard = self.client.locks().keys_upload_lock.lock().await;
+
         let olm = self.client.olm_machine().await;
         let olm = olm.as_ref().ok_or(Error::NoOlmMachine)?;
 
@@ -2486,8 +2511,10 @@ mod tests {
             Arc,
             atomic::{AtomicBool, Ordering},
         },
+        time::Duration,
     };
 
+    use futures_util::future::join;
     use matrix_sdk_test::{
         DEFAULT_TEST_ROOM_ID, JoinedRoomBuilder, SyncResponseBuilder, async_test,
         event_factory::EventFactory,
@@ -2498,6 +2525,7 @@ mod tests {
         user_id,
     };
     use serde_json::json;
+    use tokio::time::sleep;
     use wiremock::{
         Mock, MockServer, Request, ResponseTemplate,
         matchers::{header, method, path_regex},
@@ -2513,6 +2541,107 @@ mod tests {
             client::mock_matrix_session, logged_in_client, no_retry_test_client, set_client_session,
         },
     };
+
+    /// Mocks the key endpoints. The first key upload takes a while.
+    async fn mock_slow_keys_upload(server: &MockServer) {
+        let one_time_keys = json!({ "one_time_key_counts": { "signed_curve25519": 50 } });
+
+        Mock::given(method("POST"))
+            .and(path_regex(r"^/_matrix/client/.*/keys/upload$"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(&one_time_keys)
+                    .set_delay(Duration::from_millis(500)),
+            )
+            .up_to_n_times(1)
+            .mount(server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"^/_matrix/client/.*/keys/upload$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(one_time_keys))
+            .mount(server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(
+                r"^/_matrix/client/.*/keys/(query|device_signing/upload|signatures/upload)$",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .mount(server)
+            .await;
+    }
+
+    /// The `/keys/` requests which the server got so far, as the end of their
+    /// path and their body.
+    async fn received_keys_requests(server: &MockServer) -> Vec<(String, serde_json::Value)> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter_map(|r| {
+                let (_, path) = r.url.path().split_once("/keys/")?;
+                Some((path.to_owned(), r.body_json().unwrap()))
+            })
+            .collect()
+    }
+
+    async fn wait_for_keys_upload(server: &MockServer) {
+        while !received_keys_requests(server).await.iter().any(|(path, _)| path == "upload") {
+            sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    fn device_keys_uploads(requests: &[(String, serde_json::Value)]) -> Vec<&serde_json::Value> {
+        requests
+            .iter()
+            .filter(|(path, _)| path == "upload")
+            .filter_map(|(_, body)| body.get("device_keys"))
+            .collect()
+    }
+
+    #[async_test]
+    async fn test_bootstrap_cross_signing_waits_for_the_key_upload_of_a_sync() {
+        let server = MockServer::start().await;
+        let client = logged_in_client(Some(server.uri())).await;
+        mock_slow_keys_upload(&server).await;
+
+        let sync = async { client.send_outgoing_requests().await.unwrap() };
+        let bootstrap = async {
+            wait_for_keys_upload(&server).await;
+            client.encryption().bootstrap_cross_signing(None).await.unwrap();
+        };
+        join(sync, bootstrap).await;
+
+        // The device keys are uploaded only once, and the signature after them.
+        let requests = received_keys_requests(&server).await;
+        assert_eq!(device_keys_uploads(&requests).len(), 1);
+
+        let position = |name| requests.iter().position(|(path, _)| path == name).unwrap();
+        assert!(position("upload") < position("signatures/upload"));
+    }
+
+    #[async_test]
+    async fn test_sync_waits_for_the_key_upload_of_bootstrap_cross_signing() {
+        let server = MockServer::start().await;
+        let client = logged_in_client(Some(server.uri())).await;
+        mock_slow_keys_upload(&server).await;
+
+        let bootstrap = async { client.encryption().bootstrap_cross_signing(None).await.unwrap() };
+        let sync = async {
+            wait_for_keys_upload(&server).await;
+            client.send_outgoing_requests().await.unwrap();
+        };
+        join(bootstrap, sync).await;
+
+        // The device keys are uploaded only once, signed by the device and by
+        // the user identity.
+        let requests = received_keys_requests(&server).await;
+        let device_keys = device_keys_uploads(&requests);
+        assert_eq!(device_keys.len(), 1);
+
+        let user_id = client.user_id().unwrap().as_str();
+        assert_eq!(device_keys[0]["signatures"][user_id].as_object().unwrap().len(), 2);
+    }
 
     #[async_test]
     async fn test_reaction_sending() {
