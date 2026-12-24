@@ -138,6 +138,14 @@ Each entry says why Fedi needs the patch, what it changes, and when it can be dr
 - **Change:** queries the devices of those users once, for at most five seconds, and sends again to the devices that were unknown. Only joined members of the room are queried.
 - **Drop when:** upstream queries unknown devices, or Element Call sends the key again. Upstream doesn't yet.
 
+### Upload the device keys from one task at a time
+
+`dadb54f4b`
+
+- **Why:** on a new account, the automatic setup of cross-signing and the sync both upload the device keys, one of them without the signature of the user's identity. If the server handles that one last, the signature is lost and nothing uploads it again. The user's other devices then don't trust this one, and ignore the backup key it sends them.
+- **Change:** holds a lock from creating the upload request until its response is handled, so the second task finds the keys uploaded. It doesn't help if a request is cancelled on the device and still reaches the server later.
+- **Drop when:** upstream coordinates the two uploads. It doesn't yet.
+
 ### Keep our identity verified when a late response comes
 
 `7d409567d`
