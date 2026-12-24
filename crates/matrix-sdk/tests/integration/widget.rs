@@ -1432,8 +1432,7 @@ async fn test_alice_send_encrypted_to_device_that_and_carl_and_bob_receive() {
 
     let queue: Arc<std::sync::Mutex<PendingToDeviceMessages>> = Default::default();
 
-    let guard =
-        mock_server.capture_put_to_device_traffic(alice.user_id().unwrap(), queue.clone()).await;
+    let guard = mock_server.capture_put_to_device_traffic(queue.clone()).await;
 
     let bob_received: Arc<Mutex<(Option<AnyToDeviceEvent>, Option<EncryptionInfo>)>> =
         Default::default();
@@ -1963,7 +1962,7 @@ async fn test_send_internal_to_device_event() {
         "m.room.encrypted",
     ];
 
-    let (alice, bob, mock_server, driver_handle) = run_test_driver_e2e(false).await;
+    let (_alice, bob, mock_server, driver_handle) = run_test_driver_e2e(false).await;
 
     let caps = internal_types
         .iter()
@@ -1973,8 +1972,7 @@ async fn test_send_internal_to_device_event() {
     negotiate_capabilities(&driver_handle, json!(caps)).await;
 
     let queue: Arc<std::sync::Mutex<PendingToDeviceMessages>> = Default::default();
-    let guard =
-        mock_server.capture_put_to_device_traffic(alice.user_id().unwrap(), queue.clone()).await;
+    let guard = mock_server.capture_put_to_device_traffic(queue.clone()).await;
 
     for internal_type in internal_types {
         let request_id = "0000000";
@@ -2146,8 +2144,7 @@ async fn test_send_encrypted_to_device_different_content() {
 
     let queue: Arc<std::sync::Mutex<PendingToDeviceMessages>> = Default::default();
 
-    let guard =
-        mock_server.capture_put_to_device_traffic(alice.user_id().unwrap(), queue.clone()).await;
+    let guard = mock_server.capture_put_to_device_traffic(queue.clone()).await;
 
     let bob_received: HandledDeviceEventMutex = Default::default();
 
