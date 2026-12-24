@@ -43,6 +43,7 @@ mod refresh_token;
 mod room;
 mod room_preview;
 mod send_queue;
+mod sliding_sync;
 mod sync;
 mod to_device;
 #[cfg(feature = "experimental-widgets")]

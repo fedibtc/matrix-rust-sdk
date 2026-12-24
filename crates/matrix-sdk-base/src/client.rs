@@ -13,14 +13,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#[cfg(feature = "e2e-encryption")]
-use std::sync::Arc;
-#[cfg(all(feature = "e2e-encryption", feature = "unstable-msc4354"))]
-use std::sync::Mutex as StdMutex;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fmt,
     ops::Deref,
+    sync::{Arc, Mutex as StdMutex},
 };
 
 use eyeball::{SharedObservable, Subscriber};
@@ -68,7 +65,8 @@ use crate::{
     media::store::MediaStoreLock,
     response_processors::{self as processors, Context},
     room::{
-        Room, RoomInfoNotableUpdate, RoomInfoNotableUpdateReasons, RoomMembersUpdate, RoomState,
+        Room, RoomInfoNotableUpdate, RoomInfoNotableUpdateReasons, RoomMembersUpdate,
+        RoomRecencyStamp, RoomState,
     },
     store::{
         AvatarCache, BaseStateStore, DynStateStore, MemoryStore, Result as StoreResult,
@@ -169,6 +167,11 @@ pub struct BaseClient {
 
     /// The definition of what is considered a DM room.
     pub dm_room_definition: DmRoomDefinition,
+
+    /// The recency stamps that rooms had when this client joined or left them.
+    ///
+    /// See [`BaseClient::remove_answered_invites`].
+    answered_invites: Arc<StdMutex<HashMap<OwnedRoomId, RoomRecencyStamp>>>,
 }
 
 #[cfg(not(tarpaulin_include))]
@@ -249,6 +252,7 @@ impl BaseClient {
             #[cfg(feature = "experimental-x509-identity-verification")]
             x509_verifier: None,
             dm_room_definition,
+            answered_invites: Default::default(),
         }
     }
 
@@ -291,6 +295,7 @@ impl BaseClient {
             #[cfg(feature = "experimental-x509-identity-verification")]
             x509_verifier: self.x509_verifier.clone(),
             dm_room_definition: self.dm_room_definition.clone(),
+            answered_invites: self.answered_invites.clone(),
         };
 
         copy.state_store.derive_from_other(&self.state_store).await?;
@@ -571,13 +576,13 @@ impl BaseClient {
         room_id: &RoomId,
         inviter: Option<OwnedUserId>,
     ) -> Result<Room> {
+        let store_guard = self.state_store_lock().lock().await;
         let room = self.state_store.get_or_create_room(room_id, RoomState::Joined);
+        self.remember_answered_invite(&room);
 
         // If the state isn't `RoomState::Joined` then this means that we knew
         // about this room before. Let's modify the existing state now.
         if room.state() != RoomState::Joined {
-            let store_guard = self.state_store_lock().lock().await;
-
             #[cfg(feature = "e2e-encryption")]
             {
                 // If our previous state was an invite and we're now in the
@@ -622,11 +627,11 @@ impl BaseClient {
     ///
     /// Update the internal and cached state accordingly.
     pub async fn room_left(&self, room_id: &RoomId) -> Result<()> {
+        let store_guard = self.state_store_lock().lock().await;
         let room = self.state_store.get_or_create_room(room_id, RoomState::Left);
+        self.remember_answered_invite(&room);
 
         if room.state() != RoomState::Left {
-            let store_guard = self.state_store.lock().lock().await;
-
             // We are no longer joined to the room, so the invite acceptance
             // details are no longer relevant.
             #[cfg(feature = "e2e-encryption")]
@@ -644,6 +649,44 @@ impl BaseClient {
         }
 
         Ok(())
+    }
+
+    fn remember_answered_invite(&self, room: &Room) {
+        if let Some(stamp) = room.recency_stamp() {
+            self.answered_invites.lock().unwrap().insert(room.room_id().to_owned(), stamp);
+        }
+    }
+
+    /// Remove the invites that this client has already accepted or declined.
+    ///
+    /// The server can answer a sync before it handles a join, and the response
+    /// can arrive after the join has finished. Its invite would turn the joined
+    /// room back into an invited one until the next response. The same goes for
+    /// an invite that was declined.
+    ///
+    /// The `bump_stamp` of an invited room is the position of the invite in the
+    /// server's event stream, so a new invite has a higher one.
+    pub fn remove_answered_invites(
+        &self,
+        rooms: &mut BTreeMap<OwnedRoomId, v5::response::Room>,
+        _state_store_guard: &MutexGuard<'_, ()>,
+    ) {
+        let answered_invites = self.answered_invites.lock().unwrap();
+
+        rooms.retain(|room_id, room| {
+            let is_answered = room.invite_state.is_some()
+                && room.bump_stamp.is_some_and(|stamp| {
+                    answered_invites.get(room_id).is_some_and(|answered| {
+                        RoomRecencyStamp::from(u64::from(stamp)) <= *answered
+                    })
+                });
+
+            if is_answered {
+                debug!(?room_id, "Ignoring an invite that was already accepted or declined");
+            }
+
+            !is_answered
+        });
     }
 
     /// Get a lock to the state store, with an exclusive access.
