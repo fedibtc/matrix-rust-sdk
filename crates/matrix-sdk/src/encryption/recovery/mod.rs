@@ -823,12 +823,29 @@ pub(crate) mod tests {
         serde::Base64,
     };
     use serde_json::json;
+    use wiremock::{
+        Mock, ResponseTemplate,
+        matchers::{method, path_regex},
+    };
 
     use super::Recovery;
     use crate::{
         encryption::{recovery::types::RecoveryError, secret_storage::SecretStorageError},
         test_utils::mocks::MatrixMockServer,
     };
+
+    /// Without this, the error about the backup key would hide the one about
+    /// the cross-signing key.
+    async fn mock_no_saved_backup_key(server: &MatrixMockServer) {
+        Mock::given(method("GET"))
+            .and(path_regex(r"/account_data/m\.megolm_backup\.v1$"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+                "errcode": "M_NOT_FOUND",
+                "error": "Account data not found"
+            })))
+            .mount(server.server())
+            .await;
+    }
 
     // If recovery fails due when importing a secret from secret storage, we
     // should get the `ImportError` variant of `SecretStorageError`. The
@@ -862,6 +879,8 @@ pub(crate) mod tests {
             .ok(client.user_id().unwrap(), "abc")
             .mount()
             .await;
+
+        mock_no_saved_backup_key(&server).await;
 
         let recovery = Recovery { client };
 
@@ -907,6 +926,8 @@ pub(crate) mod tests {
             .mount()
             .await;
         server.mock_get_master_signing_key().ok(client.user_id().unwrap(), json!({})).mount().await;
+
+        mock_no_saved_backup_key(&server).await;
 
         let recovery = Recovery { client };
 
@@ -967,6 +988,8 @@ pub(crate) mod tests {
             )
             .mount()
             .await;
+
+        mock_no_saved_backup_key(&server).await;
 
         let recovery = Recovery { client };
 
