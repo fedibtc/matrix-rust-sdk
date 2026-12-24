@@ -168,7 +168,7 @@ pub struct BaseClient {
     /// The definition of what is considered a DM room.
     pub dm_room_definition: DmRoomDefinition,
 
-    /// The recency stamps that rooms had when this client joined or left them.
+    /// The recency stamps of the invites that this client accepted or declined.
     ///
     /// See [`BaseClient::remove_answered_invites`].
     answered_invites: Arc<StdMutex<HashMap<OwnedRoomId, RoomRecencyStamp>>>,
@@ -576,13 +576,13 @@ impl BaseClient {
         room_id: &RoomId,
         inviter: Option<OwnedUserId>,
     ) -> Result<Room> {
-        let store_guard = self.state_store_lock().lock().await;
         let room = self.state_store.get_or_create_room(room_id, RoomState::Joined);
-        self.remember_answered_invite(&room);
 
         // If the state isn't `RoomState::Joined` then this means that we knew
         // about this room before. Let's modify the existing state now.
         if room.state() != RoomState::Joined {
+            let store_guard = self.state_store_lock().lock().await;
+
             #[cfg(feature = "e2e-encryption")]
             {
                 // If our previous state was an invite and we're now in the
@@ -627,11 +627,11 @@ impl BaseClient {
     ///
     /// Update the internal and cached state accordingly.
     pub async fn room_left(&self, room_id: &RoomId) -> Result<()> {
-        let store_guard = self.state_store_lock().lock().await;
         let room = self.state_store.get_or_create_room(room_id, RoomState::Left);
-        self.remember_answered_invite(&room);
 
         if room.state() != RoomState::Left {
+            let store_guard = self.state_store.lock().lock().await;
+
             // We are no longer joined to the room, so the invite acceptance
             // details are no longer relevant.
             #[cfg(feature = "e2e-encryption")]
@@ -651,10 +651,18 @@ impl BaseClient {
         Ok(())
     }
 
-    fn remember_answered_invite(&self, room: &Room) {
-        if let Some(stamp) = room.recency_stamp() {
-            self.answered_invites.lock().unwrap().insert(room.room_id().to_owned(), stamp);
-        }
+    /// Remember that this client accepted or declined the invite with the given
+    /// stamp, for [`BaseClient::remove_answered_invites`].
+    ///
+    /// Read the stamp before sending the request that answers the invite, since
+    /// a new invite can come before the request has finished. Call this once
+    /// the request has succeeded, before [`BaseClient::room_joined`] or
+    /// [`BaseClient::room_left`].
+    pub fn remember_answered_invite(&self, room_id: &RoomId, stamp: RoomRecencyStamp) {
+        let mut answered_invites = self.answered_invites.lock().unwrap();
+        let answered = answered_invites.entry(room_id.to_owned()).or_insert(stamp);
+        // The responses to two answers can come in the other order.
+        *answered = stamp.max(*answered);
     }
 
     /// Remove the invites that this client has already accepted or declined.
@@ -666,11 +674,7 @@ impl BaseClient {
     ///
     /// The `bump_stamp` of an invited room is the position of the invite in the
     /// server's event stream, so a new invite has a higher one.
-    pub fn remove_answered_invites(
-        &self,
-        rooms: &mut BTreeMap<OwnedRoomId, v5::response::Room>,
-        _state_store_guard: &MutexGuard<'_, ()>,
-    ) {
+    pub fn remove_answered_invites(&self, rooms: &mut BTreeMap<OwnedRoomId, v5::response::Room>) {
         let answered_invites = self.answered_invites.lock().unwrap();
 
         rooms.retain(|room_id, room| {
