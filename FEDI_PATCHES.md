@@ -16,6 +16,7 @@ Each entry says why Fedi needs the patch, what it changes, and when it can be dr
 | [Calls whose focus has only an SFU URL](#calls-whose-focus-has-only-an-sfu-url) | Upstream supports this now |
 | [Timeline updates in the wrong order](#timeline-updates-in-the-wrong-order) | Upstream fixed the same problem |
 | [Slower checks while offline](#slower-checks-while-offline) | Picked from upstream |
+| [Chat updates from 0.20.1](#chat-updates-from-0201) | Picked from upstream |
 | [Older unicode-normalization](#older-unicode-normalization) | Fedi's dependencies no longer need it |
 
 ## Dependencies
@@ -38,7 +39,7 @@ Each entry says why Fedi needs the patch, what it changes, and when it can be dr
 
 ### Ruma fork
 
-`458d69c6f`, then moved to newer revisions by `fae2066f5` and `517d68a5f`
+`458d69c6f`, then moved to newer revisions by `fae2066f5`, `517d68a5f` and `ed58ffc1f`
 
 - **Why:** Fedi needs changes to Ruma that upstream Ruma does not have.
 - **Change:** takes Ruma from [fedibtc/ruma](https://github.com/fedibtc/ruma) instead of upstream. The fork adds:
@@ -46,6 +47,7 @@ Each entry says why Fedi needs the patch, what it changes, and when it can be dr
   - **Uploads without a copy** (`ebfcecea1`). See [Less memory for uploads](#less-memory-for-uploads).
   - **`m.room.retention`** (`9a7bbcfc3`). See [Message retention](#message-retention).
   - **LiveKit focus changes**, picked from upstream Ruma. See [Calls whose focus has only an SFU URL](#calls-whose-focus-has-only-an-sfu-url).
+  - **An update of the identifier code** (`4fa0a4a69`), ported from upstream Ruma `b2cb9b43`.
 - **Drop when:** the first three are in upstream Ruma or no longer needed. For the serde derives, it is enough that Fedi's bridge uses its own types.
 
 ## Media
@@ -138,6 +140,14 @@ Each entry says why Fedi needs the patch, what it changes, and when it can be dr
 - **Why:** a widget names the devices a message is for. If nothing had queried the devices of a user yet, for example when two people start with a call, the message was not sent to them. Element Call ignores this failure, so the other side never got the media key and could not hear or see the caller.
 - **Change:** queries the devices of those users once, for at most five seconds, and sends again to the devices that were unknown. Only joined members of the room are queried.
 - **Drop when:** upstream queries unknown devices, or Element Call sends the key again. Upstream doesn't yet.
+
+### Chat updates from 0.20.1
+
+21 commits, `66cc134a0` to `f3431e9a6`
+
+- **Why:** they are part of upstream's release 0.20.1, which is newer than our base.
+- **Change:** picks the upstream commits with their tests. Each commit message names its upstream commit.
+- **Drop when:** the base includes upstream release 0.20.1.
 
 ### Keep our identity verified when a late response comes
 
