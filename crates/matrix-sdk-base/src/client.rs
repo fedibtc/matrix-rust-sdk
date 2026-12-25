@@ -42,14 +42,17 @@ use ruma::{
     OwnedRoomId, OwnedUserId, RoomId, UserId,
     api::client::{self as api, sync::sync_events::v5},
     events::{
-        StateEvent, StateEventType,
+        GlobalAccountDataEventContent as _, StateEvent, StateEventType,
+        direct::DirectEventContent,
         ignored_user_list::IgnoredUserListEventContent,
         push_rules::{PushRulesEvent, PushRulesEventContent},
         room::member::SyncRoomMemberEvent,
     },
     profile::UserProfileUpdate,
     push::Ruleset,
+    serde::Raw,
 };
+use serde_json::{json, value::to_raw_value};
 use tokio::sync::{Mutex, MutexGuard, broadcast};
 #[cfg(feature = "e2e-encryption")]
 use tokio::sync::{RwLock, RwLockReadGuard};
@@ -649,6 +652,40 @@ impl BaseClient {
         }
 
         Ok(())
+    }
+
+    /// Change the stored `m.direct`, and update which rooms are direct chats.
+    ///
+    /// Call this with a change that the server has just accepted, so that it
+    /// counts before a sync brings it. It takes the change and not the whole
+    /// content, since a sync may have brought other changes in the meantime.
+    pub async fn update_direct_rooms(
+        &self,
+        change: impl FnOnce(&mut DirectEventContent),
+    ) -> Result<()> {
+        let store_guard = self.state_store_lock().lock().await;
+
+        let mut content =
+            match self.state_store.get_account_data_event_static::<DirectEventContent>().await? {
+                Some(event) => event.deserialize()?.content,
+                None => Default::default(),
+            };
+        change(&mut content);
+        let event = Raw::from_json(to_raw_value(&json!({
+            "type": content.event_type(),
+            "content": content,
+        }))?);
+
+        let mut context = Context::default();
+        processors::account_data::global(&[event]).apply(&mut context, &self.state_store).await;
+        processors::changes::save_and_apply(
+            context,
+            &self.state_store,
+            &store_guard,
+            &self.ignore_user_list_changes,
+            None,
+        )
+        .await
     }
 
     /// Remember that this client accepted or declined the invite with the given

@@ -1,16 +1,26 @@
 use std::time::Duration;
 
 use matrix_sdk::{
-    Client, RoomState, SlidingSync, SlidingSyncList, SlidingSyncMode, assert_let_timeout,
+    Client, Room, RoomState, SlidingSync, SlidingSyncList, SlidingSyncMode, assert_let_timeout,
     send_queue::RoomSendQueueUpdate, test_utils::mocks::MatrixMockServer,
 };
 #[cfg(feature = "e2e-encryption")]
 use matrix_sdk_common::cross_process_lock::CrossProcessLockConfig;
-use matrix_sdk_test::async_test;
-use ruma::{RoomId, UserId, event_id, events::room::message::RoomMessageEventContent, room_id};
+use matrix_sdk_test::{async_test, event_factory::EventFactory};
+use ruma::{
+    RoomId, UserId, event_id,
+    events::{
+        direct::DirectEventContent,
+        room::{member::MembershipState, message::RoomMessageEventContent},
+    },
+    room_id, user_id,
+};
 use serde_json::{Value, json};
 use tokio::{task::JoinHandle, time::sleep};
-use wiremock::ResponseTemplate;
+use wiremock::{
+    Mock, ResponseTemplate,
+    matchers::{method, path_regex},
+};
 
 /// `stamp` is the position of the invite in the server's event stream.
 fn invite(own_user_id: &UserId, stamp: u64) -> Value {
@@ -247,4 +257,117 @@ async fn test_invite_counts_after_a_failed_join() {
     let sliding_sync = new_sliding_sync(&client).await;
     sync(&server, &sliding_sync, response("2", room_id, invite(own_user_id, 10))).await;
     assert_eq!(client.get_room(room_id).unwrap().state(), RoomState::Invited);
+}
+
+/// A response that only has account data: `m.direct`, or something else.
+fn account_data(pos: &str, direct: Option<Value>) -> ResponseTemplate {
+    let event = match direct {
+        Some(content) => json!({ "type": "m.direct", "content": content }),
+        None => json!({ "type": "org.example.other", "content": {} }),
+    };
+    ResponseTemplate::new(200).set_body_json(json!({
+        "pos": pos,
+        "extensions": { "account_data": { "global": [event] } },
+    }))
+}
+
+/// Accept a direct invite from Alice while a sync response is on its way, and
+/// return the room. The server had `direct` as `m.direct` before.
+async fn accept_direct_invite(
+    server: &MatrixMockServer,
+    room_id: &RoomId,
+    direct: Value,
+    put_delay: Duration,
+    response_after_put: Option<ResponseTemplate>,
+) -> (Room, SlidingSync) {
+    let client = server.client_builder().build().await;
+    let own_user_id = client.user_id().unwrap();
+    let sliding_sync = new_sliding_sync(&client).await;
+
+    let mut direct_invite = invite(own_user_id, 10);
+    direct_invite["invite_state"][0]["content"]["is_direct"] = json!(true);
+    sync(server, &sliding_sync, response("1", room_id, direct_invite)).await;
+    sync(server, &sliding_sync, account_data("2", Some(direct.clone()))).await;
+
+    let f = EventFactory::new().room(room_id);
+    server.mock_room_join(room_id).ok().mount().await;
+    server
+        .mock_get_members()
+        .ok(vec![
+            f.member(user_id!("@alice:example.org")).membership(MembershipState::Join).into_raw(),
+            f.member(own_user_id).membership(MembershipState::Join).into_raw(),
+        ])
+        .mount()
+        .await;
+    for (verb, body, delay) in [("GET", direct, Duration::ZERO), ("PUT", json!({}), put_delay)] {
+        Mock::given(method(verb))
+            .and(path_regex("/account_data/m.direct$"))
+            .respond_with(ResponseTemplate::new(200).set_delay(delay).set_body_json(body))
+            .expect(1)
+            .mount(server.server())
+            .await;
+    }
+
+    let room = client.get_room(room_id).unwrap();
+    let join = tokio::spawn({
+        let room = room.clone();
+        async move { room.join().await.unwrap() }
+    });
+    if let Some(answer) = response_after_put {
+        while !server.server().received_requests().await.unwrap().iter().any(|request| {
+            request.method.as_str() == "PUT" && request.url.path().ends_with("/m.direct")
+        }) {
+            sleep(Duration::from_millis(5)).await;
+        }
+        sync(server, &sliding_sync, answer).await;
+        assert!(!join.is_finished());
+    }
+    join.await.unwrap();
+    (room, sliding_sync)
+}
+
+#[async_test]
+async fn test_accepted_direct_invite_is_a_direct_chat_at_once() {
+    let server = MatrixMockServer::new().await;
+    let direct = json!({ "@bob:example.org": ["!bob:example.org"] });
+    let (room, sliding_sync) =
+        accept_direct_invite(&server, room_id!("!room:example.org"), direct, Duration::ZERO, None)
+            .await;
+    assert!(room.direct_targets().contains("@alice:example.org"));
+
+    // The next response applies the stored `m.direct` again.
+    sync(&server, &sliding_sync, account_data("3", None)).await;
+    assert!(room.direct_targets().contains("@alice:example.org"));
+}
+
+#[async_test]
+async fn test_marking_a_direct_chat_keeps_what_a_sync_brings_meanwhile() {
+    let server = MatrixMockServer::new().await;
+    // Another device adds a chat right after our change, and the sync that
+    // brings both is faster than the response to our change.
+    let newer = json!({
+        "@alice:example.org": ["!room:example.org"],
+        "@bob:example.org": ["!bob:example.org"],
+    });
+    let (room, sliding_sync) = accept_direct_invite(
+        &server,
+        room_id!("!room:example.org"),
+        json!({}),
+        Duration::from_millis(500),
+        Some(account_data("3", Some(newer))),
+    )
+    .await;
+
+    sync(&server, &sliding_sync, account_data("4", None)).await;
+    assert!(room.direct_targets().contains("@alice:example.org"));
+    let content = room
+        .client()
+        .account()
+        .account_data::<DirectEventContent>()
+        .await
+        .unwrap()
+        .unwrap()
+        .deserialize()
+        .unwrap();
+    assert_eq!(content.len(), 2);
 }

@@ -1888,28 +1888,35 @@ impl Room {
 
         let this_room_id = self.inner.room_id();
 
+        let mut room_members = Vec::new();
         if is_direct {
-            let mut room_members = self.members(RoomMemberships::ACTIVE).await?;
+            room_members = self.members(RoomMemberships::ACTIVE).await?;
             room_members.retain(|member| member.user_id() != self.own_user_id());
-
-            for member in room_members {
-                let entry = content.entry(member.user_id().into()).or_default();
-                if !entry.iter().any(|room_id| room_id == this_room_id) {
-                    entry.push(this_room_id.to_owned());
-                }
-            }
-        } else {
-            for list in content.values_mut() {
-                list.retain(|room_id| *room_id != this_room_id);
-            }
-
-            // Remove user ids that don't have any room marked as DM
-            content.retain(|_, list| !list.is_empty());
         }
+
+        let change = |content: &mut DirectEventContent| {
+            if is_direct {
+                for member in &room_members {
+                    let entry = content.entry(member.user_id().into()).or_default();
+                    if !entry.iter().any(|room_id| room_id == this_room_id) {
+                        entry.push(this_room_id.to_owned());
+                    }
+                }
+            } else {
+                for list in content.values_mut() {
+                    list.retain(|room_id| *room_id != this_room_id);
+                }
+
+                // Remove user ids that don't have any room marked as DM
+                content.retain(|_, list| !list.is_empty());
+            }
+        };
+        change(&mut content);
 
         let request = set_global_account_data::v3::Request::new(user_id.to_owned(), &content)?;
 
         self.client.send(request).await?;
+        self.client.base_client().update_direct_rooms(change).await?;
         Ok(())
     }
 
