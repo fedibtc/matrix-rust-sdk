@@ -126,6 +126,14 @@ Each entry says why Fedi needs the patch, what it changes, and when it can be dr
 - **Change:** holds a lock from the check until the backup is created.
 - **Drop when:** upstream makes the check and the creation one step. It doesn't yet.
 
+### Back up new room keys at once
+
+The commit that adds this entry
+
+- **Why:** the key that is created to send a message was only backed up when the next response of the encryption sync came. Older versions of Synapse answered that sync after any event. Newer ones, such as 1.165, wait until its timeout of 30 seconds. Until then, or until the next start if the app is closed, a restored account can't read the message.
+- **Change:** the upload to the backup starts whenever the crypto store has saved room keys, and when a stored backup is resumed at the start.
+- **Drop when:** upstream starts the upload without waiting for a sync. It doesn't yet.
+
 ### Read the stored backup key
 
 `621f9c77e`

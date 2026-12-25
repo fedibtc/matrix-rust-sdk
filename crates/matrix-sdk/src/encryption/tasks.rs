@@ -21,7 +21,10 @@ use matrix_sdk_base::crypto::store::types::{RoomKeyBundleInfo, RoomPendingKeyBun
 use matrix_sdk_base::crypto::types::events::room::encrypted::{
     EncryptedEvent, RoomEventEncryptionScheme,
 };
-use matrix_sdk_common::failures_cache::FailuresCache;
+use matrix_sdk_common::{
+    executor::{AbortOnDrop, JoinHandleExt as _},
+    failures_cache::FailuresCache,
+};
 #[cfg(not(feature = "experimental-encrypted-state-events"))]
 use ruma::events::room::encrypted::{EncryptedEventScheme, OriginalSyncRoomEncryptedEvent};
 #[cfg(feature = "experimental-encrypted-state-events")]
@@ -44,6 +47,7 @@ type DownloadCache = FailuresCache<RoomKeyInfo>;
 #[derive(Default)]
 pub(crate) struct ClientTasks {
     pub(crate) upload_room_keys: Option<BackupUploadingTask>,
+    pub(crate) back_up_new_room_keys: Option<NewRoomKeysTask>,
     pub(crate) download_room_keys: Option<BackupDownloadTask>,
     pub(crate) update_recovery_state_after_backup: Option<JoinHandle<()>>,
     pub(crate) receive_historic_room_key_bundles: Option<BundleReceiverTask>,
@@ -96,6 +100,38 @@ impl BackupUploadingTask {
                 break;
             }
         }
+    }
+}
+
+/// Asks the [`BackupUploadingTask`] to back up new room keys as soon as they
+/// are stored.
+///
+/// Otherwise the key that we create to send a message would only be backed up
+/// once the next response of a sync comes, which can take as long as the sync's
+/// timeout.
+///
+/// It listens to the current `OlmMachine`, so it needs to be replaced when that
+/// one gets regenerated.
+pub(crate) struct NewRoomKeysTask {
+    _handle: AbortOnDrop<()>,
+}
+
+impl NewRoomKeysTask {
+    pub(crate) async fn new(client: &Client) -> Self {
+        let stream = client.encryption().room_keys_received_stream().await.expect("E2EE tasks should only be initialized once we have logged in and have access to an OlmMachine");
+        let client = client.downgrade();
+
+        let handle = spawn(async move {
+            let mut stream = pin!(stream);
+
+            // If we missed some updates, there are new room keys as well.
+            while stream.next().await.is_some() {
+                let Some(client) = client.get() else { break };
+                client.encryption().backups().maybe_trigger_backup();
+            }
+        });
+
+        Self { _handle: handle.abort_on_drop() }
     }
 }
 

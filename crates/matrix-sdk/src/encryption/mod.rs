@@ -87,7 +87,7 @@ use ruma::{
     to_device::DeviceIdOrAllDevices,
 };
 use serde::{Deserialize, de::Error as _};
-use tasks::BundleReceiverTask;
+use tasks::{BundleReceiverTask, NewRoomKeysTask};
 use tokio::sync::{Mutex, RwLockReadGuard};
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 use tracing::{Instrument, Span, debug, error, instrument, warn};
@@ -2123,6 +2123,13 @@ impl Encryption {
                 drop(olm_machine_guard);
                 // Recreate the OlmMachine.
                 self.client.base_client().regenerate_olm(None).await?;
+
+                // Listen to the new one, and back up the room keys that were
+                // stored in the meantime.
+                let new_room_keys_task = NewRoomKeysTask::new(&self.client).await;
+                self.client.inner.e2ee.tasks.lock().back_up_new_room_keys =
+                    Some(new_room_keys_task);
+                self.backups().maybe_trigger_backup();
             }
             Ok(generation_number)
         } else {
@@ -2232,6 +2239,8 @@ impl Encryption {
             None
         };
 
+        let new_room_keys_task = NewRoomKeysTask::new(&self.client).await;
+
         let mut tasks = self.client.inner.e2ee.tasks.lock();
 
         let this = self.clone();
@@ -2259,6 +2268,7 @@ impl Encryption {
         ));
 
         tasks.receive_historic_room_key_bundles = bundle_receiver_task;
+        tasks.back_up_new_room_keys = Some(new_room_keys_task);
 
         self.setup_room_membership_session_discard_handler();
     }

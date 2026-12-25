@@ -958,6 +958,10 @@ impl Backups {
 
                 self.enable(olm_machine, backup_key, version).await?;
 
+                // There may be room keys that we didn't upload before the
+                // client was closed.
+                self.maybe_trigger_backup();
+
                 Ok(true)
             } else {
                 Ok(false)
@@ -1180,6 +1184,59 @@ mod test {
 
         serde_json::from_value(json)
             .expect("We should be able to deserialize our exported room key")
+    }
+
+    #[async_test]
+    async fn test_new_room_keys_are_backed_up_after_the_olm_machine_is_regenerated() {
+        let server = MockServer::start().await;
+        let client = logged_in_client(Some(server.uri())).await;
+
+        Mock::given(method("POST"))
+            .and(path("_matrix/client/unstable/room_keys/version"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "version": "1" })))
+            .mount(&server)
+            .await;
+
+        let (sender, mut uploads) = tokio::sync::mpsc::unbounded_channel();
+        Mock::given(method("PUT"))
+            .and(path("_matrix/client/unstable/room_keys/keys"))
+            .respond_with(move |_: &wiremock::Request| {
+                let _ = sender.send(());
+                ResponseTemplate::new(200).set_body_json(json!({ "count": 1, "etag": "abc" }))
+            })
+            .mount(&server)
+            .await;
+
+        client.encryption().wait_for_e2ee_initialization_tasks().await;
+        client.encryption().backups().create().await.unwrap();
+
+        // Something can still use the old `OlmMachine` after it got
+        // regenerated.
+        let old_olm_machine = client.olm_machine().await.clone().unwrap();
+
+        // Take the lock as if another process had held it before.
+        client.encryption().enable_cross_process_store_lock("test".to_owned()).await.unwrap();
+        *client.locks().crypto_store_generation.lock().await = None;
+        let _guard = client.encryption().spin_lock_store(None).await.unwrap().unwrap();
+        assert!(!client.olm_machine().await.as_ref().unwrap().same_as(&old_olm_machine));
+
+        // Let the upload that this triggers finish, so that it's not the one we
+        // wait for below.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        // Store the room key without any of the methods that trigger a backup
+        // themselves.
+        client
+            .olm_machine()
+            .await
+            .as_ref()
+            .unwrap()
+            .store()
+            .import_exported_room_keys(vec![room_key()], |_, _| {})
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), uploads.recv()).await.unwrap().unwrap();
     }
 
     async fn backup_disabling_test_body(

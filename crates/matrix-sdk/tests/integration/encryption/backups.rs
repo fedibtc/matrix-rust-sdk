@@ -637,11 +637,100 @@ async fn setup_create_room_and_send_message_mocks(server: &wiremock::MockServer)
         .await;
 }
 
+/// Test that the room key we create to send a message is uploaded to the backup
+/// at once, and not only when the next response of a sync comes.
+#[async_test]
+async fn test_new_room_key_is_backed_up_without_a_sync() -> TestResult {
+    let session = matrix_session_example();
+    let (client, server) = no_retry_test_client_with_server().await;
+    client.restore_session(session).await?;
+
+    let mut uploads = mock_successful_key_uploads(&server).await;
+    setup_create_room_and_send_message_mocks(&server).await;
+
+    client.encryption().backups().create().await?;
+
+    let room = client.create_room(CreateRoomRequest::new()).await?;
+    room.enable_encryption().await?;
+
+    room.send(RoomMessageEventContent::text_plain("Hello world")).await?;
+    timeout(uploads.recv(), Duration::from_secs(5)).await?;
+
+    // The second message uses the same room key, so there's nothing to upload.
+    room.send(RoomMessageEventContent::text_plain("Hello again")).await?;
+    timeout(uploads.recv(), Duration::from_millis(500)).await.unwrap_err();
+
+    server.verify().await;
+    Ok(())
+}
+
+/// Test that room keys that we couldn't upload are uploaded when the client is
+/// restored, and not only when the next response of a sync comes.
+#[async_test]
+#[cfg(feature = "sqlite")]
+async fn test_resumed_backup_uploads_remaining_room_keys() -> TestResult {
+    let dir = tempdir()?;
+    let session = matrix_session_example();
+    let server = wiremock::MockServer::start().await;
+
+    let build_client = async || {
+        Client::builder()
+            .homeserver_url(server.uri())
+            .server_versions([ruma::api::MatrixVersion::V1_0])
+            .request_config(RequestConfig::new().disable_retry())
+            .sqlite_store(dir.path(), None)
+            .build()
+            .await
+    };
+
+    let client = build_client().await?;
+    client.restore_session(session.clone()).await?;
+
+    {
+        let _broken_uploads = Mock::given(method("PUT"))
+            .and(path("_matrix/client/unstable/room_keys/keys"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount_as_scoped(&server)
+            .await;
+
+        setup_backups(&client, &server).await;
+        client.encryption().backups().wait_for_steady_state().await.unwrap_err();
+        drop(client);
+    }
+
+    let mut uploads = mock_successful_key_uploads(&server).await;
+
+    let client = build_client().await?;
+    client.restore_session(session).await?;
+    timeout(uploads.recv(), Duration::from_secs(5)).await?;
+
+    server.verify().await;
+    Ok(())
+}
+
+/// Accept uploads of room keys to the backup, and get a message for each one.
+async fn mock_successful_key_uploads(
+    server: &wiremock::MockServer,
+) -> tokio::sync::mpsc::UnboundedReceiver<()> {
+    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+
+    Mock::given(method("PUT"))
+        .and(path("_matrix/client/unstable/room_keys/keys"))
+        .and(header("authorization", "Bearer 1234"))
+        .respond_with(move |_: &wiremock::Request| {
+            let _ = sender.send(());
+            ResponseTemplate::new(200).set_body_json(json!({ "count": 1, "etag": "abcdefg" }))
+        })
+        .mount(server)
+        .await;
+
+    receiver
+}
+
 /// Test that new room keys are uploaded to backup when they are known/imported.
-/// Current implementation of the backup module will try to trigger a backup
-/// upload at the end of a sync. For simplicity we are testing here that the
-/// upload is triggered when a new outbound room key is created. But it would
-/// work for a key received via a to device event as well.
+/// For simplicity we are testing here that the upload is triggered when a new
+/// outbound room key is created. But it would work for a key received via a to
+/// device event as well.
 #[async_test]
 async fn test_incremental_upload_of_keys() -> TestResult {
     let session = matrix_session_example();
