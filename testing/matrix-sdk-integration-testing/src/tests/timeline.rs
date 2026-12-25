@@ -202,7 +202,7 @@ async fn test_toggling_reaction() -> Result<()> {
         sleep(Duration::from_secs(2)).await;
 
         assert_let_timeout!(Some(timeline_updates) = stream.next());
-        assert_eq!(timeline_updates.len(), 3);
+        assert_eq!(timeline_updates.len(), 2);
 
         // Local echo is added.
         {
@@ -213,21 +213,17 @@ async fn test_toggling_reaction() -> Result<()> {
             assert_matches!(reaction.send_state, Some(EventSendState::NotSentYet { .. }));
         }
 
-        // Then the reaction is marked as sent, and its remote echo, inserted in
-        // the Event Cache by the Send Queue, replaces it.
-        for (i, timeline_update) in timeline_updates.iter().enumerate().skip(1) {
-            let event = assert_event_is_updated!(timeline_update, event_id, message_position);
+        // Then the reaction is marked as sent. It stays local, because no sync
+        // brings its remote echo.
+        {
+            let event = assert_event_is_updated!(timeline_updates[1], event_id, message_position);
 
             let reactions = event.reactions().clone();
             let reactions = reactions.get(&reaction_key).unwrap();
             assert_eq!(reactions.keys().count(), 1);
 
             let reaction = reactions.get(&user_id).unwrap();
-            if i == 1 {
-                assert_matches!(reaction.send_state, Some(EventSendState::Sent { .. }));
-            } else {
-                assert_matches!(reaction.send_state, None);
-            }
+            assert_matches!(reaction.send_state, Some(EventSendState::Sent { .. }));
 
             // Remote event should have a timestamp <= than now.
             // Note: this can actually be equal because if the timestamp from
