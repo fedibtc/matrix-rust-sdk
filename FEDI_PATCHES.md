@@ -17,6 +17,7 @@ Each entry says why Fedi needs the patch, what it changes, and when it can be dr
 | [Timeline updates in the wrong order](#timeline-updates-in-the-wrong-order) | Upstream fixed the same problem |
 | [Slower checks while offline](#slower-checks-while-offline) | Picked from upstream |
 | [Chat updates from 0.20.1](#chat-updates-from-0201) | Picked from upstream |
+| [QR login tests that hang](#qr-login-tests-that-hang) | Picked from upstream |
 | [Older unicode-normalization](#older-unicode-normalization) | Fedi's dependencies no longer need it |
 
 ## Dependencies
@@ -295,8 +296,16 @@ The commit that adds this entry
 
 ### Check script for changes to this fork
 
-`baa425eed`
+`baa425eed`, `a83884d34`
 
 - **Why:** changes to this fork are checked before they are merged.
-- **Change:** adds a script under `.config` that checks `matrix-sdk` and `matrix-sdk-ffi`, and runs the send queue unit tests of `matrix-sdk`, with a pinned toolchain. It does not run the tests of the other patches.
+- **Change:** adds a script under `.config` that runs the unit tests of every crate under `crates/`, with a pinned toolchain. It does not run the tests in `testing/matrix-sdk-integration-testing`, which need a homeserver.
 - **Drop when:** never, as long as the fork is maintained.
+
+### QR login tests that hang
+
+`e975d2e37`, `730963d82`
+
+- **Why:** in two tests of the QR code login, one side could wait forever for a message that the other never sent. In some runs the test only ended when it was killed after 3 minutes.
+- **Change:** the tests cancel only after the other side is done. Only test code changes.
+- **Drop when:** the base includes upstream `4b6229c65` and `07e3b4a9b`.
