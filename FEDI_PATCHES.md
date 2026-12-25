@@ -299,7 +299,7 @@ The commit that adds this entry
 `baa425eed`, `a83884d34`
 
 - **Why:** changes to this fork are checked before they are merged.
-- **Change:** adds a script under `.config` that runs the unit tests of every crate under `crates/`, and the tests in `testing/matrix-sdk-integration-testing` with a local Synapse, with a pinned toolchain. Synapse is the version that `coverage.yml` uses: with 1.164 and 1.165, ten of these tests fail.
+- **Change:** adds a script under `.config` that runs the unit tests of every crate under `crates/`, and the tests in `testing/matrix-sdk-integration-testing` with a local Synapse, with a pinned toolchain. It also checks that the SDK compiles for the web app. Synapse is the version that `coverage.yml` uses: with 1.164 and 1.165, ten of these tests fail.
 - **Drop when:** never, as long as the fork is maintained.
 
 ### QR login tests that hang

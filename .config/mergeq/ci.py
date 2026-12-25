@@ -120,6 +120,17 @@ def main() -> int:
 
     t_start = time.monotonic()
     run_step("rustc-version", ["rustc", "--version"], env)
+    # The crates and features that Fedi's web app uses.
+    web = ["e2e-encryption", "experimental-push-secrets", "experimental-widgets", "indexeddb", "js"]
+    run_step(
+        "check-wasm",
+        [
+            *("cargo", "check", "--locked", "--target", "wasm32-unknown-unknown"),
+            *("-p", "matrix-sdk", "-p", "matrix-sdk-ui", "--no-default-features"),
+            *("--features", ",".join(f"matrix-sdk/{feature}" for feature in web)),
+        ],
+        env,
+    )
     # Every crate under crates/, whose directories are named after their packages.
     crates = sorted(path.parent.name for path in ROOT.glob("crates/*/Cargo.toml"))
     packages = [arg for name in (*crates, "matrix-sdk-integration-testing") for arg in ("-p", name)]
