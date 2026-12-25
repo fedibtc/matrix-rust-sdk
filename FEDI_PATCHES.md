@@ -264,7 +264,7 @@ The commit that adds this entry
   - The send queue stores the event before it forgets the request, so that the event is always in one of the two. It also does so if the room has no events yet, and for a message that is deleted while it is being sent.
   - The latest event of a room is the last sent one until the server's version arrives, and then that version, although it has the same ID.
   - `RoomEventCache::events` and `subscribe` don't include the sent events. Use `events_with_sent_events` or `subscribe_with_sent_events`. `find_event` finds both.
-- **In a rebase:** keep `insert_sent_event_from_send_queue` from adding events to the room's linked chunk, which is what upstream does since `40738ae11`. Upstream's `test_local_echo_to_send_event_has_encryption_info` expects that a sent event stops being local without a sync; ours doesn't.
+- **In a rebase:** keep `insert_sent_event_from_send_queue` from adding events to the room's linked chunk, which is what upstream does since `40738ae11`. Upstream's `test_local_echo_to_send_event_has_encryption_info` and `test_toggling_reaction` expect that a sent event stops being local without a sync; ours don't.
 - **Drop when:** upstream no longer adds sent events to the room's events before a sync brings them.
 
 ### Fedi's group tips don't count as unread
