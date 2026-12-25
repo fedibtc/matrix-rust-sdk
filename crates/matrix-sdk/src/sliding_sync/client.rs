@@ -1,23 +1,32 @@
-use std::collections::BTreeSet;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use futures_util::future::try_join_all;
 use matrix_sdk_base::{
-    RequestedRequiredStates, ThreadSubscriptionCatchupToken, sync::SyncResponse, timer,
+    RequestedRequiredStates, RoomState, ThreadSubscriptionCatchupToken,
+    deserialized_responses::RawSyncOrStrippedState, sync::SyncResponse, timer,
 };
-use matrix_sdk_common::deserialized_responses::ProcessedToDeviceEvent;
+use matrix_sdk_common::{deserialized_responses::ProcessedToDeviceEvent, timeout::timeout};
 use ruma::{
-    OwnedRoomId,
+    OwnedRoomId, RoomId,
     api::{
         FeatureFlag, SupportedVersions,
         client::sync::sync_events::v5::{self as http, response},
     },
-    events::GlobalAccountDataEventType,
+    assign,
+    events::{
+        AnySyncStateEvent, GlobalAccountDataEventType, StateEventType,
+        room::{create::RoomCreateEventContent, member::MembershipState},
+    },
+    serde::Raw,
 };
 use tokio::sync::MutexGuard;
-use tracing::error;
+use tracing::{debug, error, warn};
 
 use super::{SlidingSync, SlidingSyncBuilder};
-use crate::{Client, Result, sync::subscribe_to_room_latest_events};
+use crate::{Client, Result, config::RequestConfig, sync::subscribe_to_room_latest_events};
 
 /// A sliding sync version.
 #[derive(Clone, Debug)]
@@ -275,6 +284,128 @@ impl SlidingSyncResponseProcessor {
         self.client.call_sync_response_handlers(&response).await?;
 
         Ok(response)
+    }
+}
+
+/// Add the state that the server left out for rooms that the user has joined.
+///
+/// Synapse counts a room as sent once it has sent the invite. If a response
+/// doesn't have the room when the user joins, for example because the room is
+/// outside the list's range, the next one with the room only has what changed
+/// since the invite, and the rest of the state never comes.
+///
+/// A joined room without its `m.room.create` is such a room. Its required state
+/// is requested on a connection of its own. If that fails, the next
+/// response with the room tries again.
+pub(super) async fn add_missing_state(
+    client: &Client,
+    rooms: &mut BTreeMap<OwnedRoomId, response::Room>,
+    requested_required_states: &RequestedRequiredStates,
+) {
+    let mut room_subscriptions = BTreeMap::new();
+
+    for (room_id, room) in rooms.iter() {
+        let required_state = requested_required_states.for_room(room_id);
+
+        if room.initial != Some(true)
+            && room.invite_state.is_none()
+            && required_state.contains(&(StateEventType::RoomCreate, String::new()))
+            && is_joined_without_state(client, room_id, room).await
+        {
+            room_subscriptions.insert(
+                room_id.clone(),
+                assign!(http::request::RoomSubscription::default(), {
+                    // The members come with the sync itself.
+                    required_state: required_state
+                        .iter()
+                        .filter(|(event_type, _)| *event_type != StateEventType::RoomMember)
+                        .cloned()
+                        .collect(),
+                }),
+            );
+        }
+    }
+
+    if room_subscriptions.is_empty() {
+        return;
+    }
+
+    debug!(rooms = ?room_subscriptions.keys(), "Requesting the missing state of joined rooms");
+
+    let request = assign!(http::Request::new(), {
+        conn_id: Some("missing-state".to_owned()),
+        set_presence: client.sync_presence(),
+        room_subscriptions,
+    });
+    let request = client
+        .send(request)
+        .with_request_config(RequestConfig::new().disable_retry())
+        .into_future();
+
+    // The sync waits for this, so don't let it wait for long. The timeout of
+    // `RequestConfig` has no effect on wasm.
+    let response = match timeout(request, Duration::from_secs(10)).await {
+        Ok(Ok(response)) => response,
+        Ok(Err(error)) => {
+            warn!(?error, "Failed to get the missing state of joined rooms");
+            return;
+        }
+        Err(_) => {
+            warn!("Getting the missing state of joined rooms took too long");
+            return;
+        }
+    };
+
+    for (room_id, complete_room) in response.rooms {
+        let Some(room) = rooms.get_mut(&room_id) else { continue };
+
+        // Only add what is missing: subscribers would get the rest twice.
+        let known: BTreeSet<_> = room.required_state.iter().filter_map(state_key).collect();
+        room.required_state.extend(
+            complete_room
+                .required_state
+                .into_iter()
+                .filter(|event| state_key(event).is_some_and(|key| !known.contains(&key))),
+        );
+    }
+}
+
+/// The type and the state key of a state event.
+fn state_key(event: &Raw<AnySyncStateEvent>) -> Option<(String, String)> {
+    Some((event.get_field("type").ok()??, event.get_field("state_key").ok()??))
+}
+
+/// Whether the user has joined the room, and neither the store nor `response`
+/// has its `m.room.create` event.
+async fn is_joined_without_state(
+    client: &Client,
+    room_id: &RoomId,
+    response: &response::Room,
+) -> bool {
+    let room = client.get_room(room_id);
+    let mut is_joined = room.as_ref().is_some_and(|room| room.state() == RoomState::Joined);
+
+    for event in &response.required_state {
+        match event.deserialize() {
+            Ok(AnySyncStateEvent::RoomCreate(_)) => return false,
+            Ok(AnySyncStateEvent::RoomMember(event))
+                if Some(event.state_key().as_ref()) == client.user_id() =>
+            {
+                is_joined = *event.membership() == MembershipState::Join;
+            }
+            _ => {}
+        }
+    }
+
+    let Some(room) = room.filter(|_| is_joined) else { return false };
+
+    // The invite's `m.room.create` is a stripped one.
+    match room.get_state_event_static::<RoomCreateEventContent>().await {
+        Ok(event) => !matches!(event, Some(RawSyncOrStrippedState::Sync(_))),
+        Err(error) => {
+            warn!(?room_id, ?error, "Failed to read the room's `m.room.create`");
+            false
+        }
     }
 }
 

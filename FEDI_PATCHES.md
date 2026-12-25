@@ -220,6 +220,13 @@ Each entry says why Fedi needs the patch, what it changes, and when it can be dr
 - **Limit:** an invite that comes without a `bump_stamp`, or to a room that this client didn't know when it joined, still counts. On a server whose stamps don't only grow, a new invite could be ignored.
 - **Drop when:** upstream ignores such invites. It doesn't yet.
 
+### The state of a joined room is requested when the server leaves it out
+
+- **Why:** Synapse counts a room as sent once it has sent the invite. If the room is missing from the response that covers the join, for example because it is outside the list's range at that moment, the next response with the room only has what changed since the invite. The room then never gets the rest of its state, such as the power levels, the join rules and the time it was created.
+- **Change:** before a response is processed, a joined room that is not `initial` and has no full `m.room.create` gets its required state, except for members, from a separate sliding sync request with its own `conn_id`. If that fails, the next response with the room tries again, which also repairs rooms that already have the problem.
+- **Limit:** the sync waits for this request, for at most 10 seconds.
+- **Drop when:** Synapse sends the whole state after a join in all cases. Version 1.165.0 doesn't.
+
 ## Event cache and timeline
 
 ### Callback for stored events

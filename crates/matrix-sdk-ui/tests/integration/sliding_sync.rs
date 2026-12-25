@@ -41,6 +41,8 @@ pub(crate) async fn check_requests(server: &MockServer, expected_requests: &[ser
     assert_eq!(num_requests, expected_requests.len(), "missing requests");
 }
 
+/// Match the sliding sync requests, except for those that get the missing state
+/// of joined rooms: the rooms in these tests rarely have an `m.room.create`.
 pub(crate) struct SlidingSyncMatcher;
 
 #[derive(serde::Deserialize)]
@@ -54,6 +56,9 @@ impl Match for SlidingSyncMatcher {
     fn matches(&self, request: &Request) -> bool {
         request.url.path() == "/_matrix/client/unstable/org.matrix.simplified_msc3575/sync"
             && request.method == Method::POST
+            && request
+                .body_json::<PartialSlidingSyncRequest>()
+                .is_ok_and(|request| request.conn_id.as_deref() != Some("missing-state"))
     }
 }
 
