@@ -1073,8 +1073,26 @@ async fn test_local_echo_to_send_event_has_encryption_info() -> TestResult {
         assert_matches!(vector_diff, Some(VectorDiff::Set { index: 0, value }) => value);
     assert_matches!(sent_event.send_state(), Some(EventSendState::Sent { .. }));
 
-    // Now the next update, since we're not syncing, should be the send queue
-    // inserting the event into the event cache.
+    // Since we're not syncing, the event stays a local echo: the event cache
+    // keeps the sent event apart from the events of the room.
+    sleep(Duration::from_millis(500)).await;
+    assert_pending!(stream);
+    assert!(sent_event.is_local_echo());
+
+    let (room_event_cache, _drop_handles) =
+        alice.event_cache().unwrap().room(room.room_id()).await?;
+    let (_, sent_events) = room_event_cache.events_with_sent_events().await?;
+    assert_eq!(sent_events.len(), 1);
+
+    // The encryption info should be correctly populated.
+    let encryption_info =
+        sent_events[0].encryption_info().expect("The event should have encryption info available");
+
+    // Since we're the sender, we should be in the verified state.
+    assert_eq!(encryption_info.verification_state, VerificationState::Verified);
+
+    // Now a sync brings the event.
+    alice.sync_once(Default::default()).await?;
 
     // We first remove the old item.
     let vector_diff = timeout(Duration::from_secs(5), stream.next()).await?;
@@ -1082,14 +1100,10 @@ async fn test_local_echo_to_send_event_has_encryption_info() -> TestResult {
 
     // Now the new event with the encryption info arrives.
     let vector_diff = timeout(Duration::from_secs(5), stream.next()).await?;
-    let sent_event = assert_matches!(vector_diff, Some(VectorDiff::PushBack {  value }) => value);
-
-    // The encryption info should be correctly populated.
-    let encryption_info =
-        sent_event.encryption_info().expect("The event should have encryption info available");
-
-    // Since we're the sender, we should be in the verified state.
-    assert_eq!(encryption_info.verification_state, VerificationState::Verified);
+    let received_event =
+        assert_matches!(vector_diff, Some(VectorDiff::PushBack { value }) => value);
+    assert!(!received_event.is_local_echo());
+    assert!(received_event.encryption_info().is_some());
     assert_pending!(stream);
 
     Ok(())
