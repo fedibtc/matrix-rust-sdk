@@ -50,7 +50,10 @@ use tokio::{
 use tracing::{Instrument, Span, debug, error, info, instrument, trace, warn};
 
 pub use self::{builder::*, client::VersionBuilderError, error::*, list::*};
-use self::{cache::restore_sliding_sync_state, client::SlidingSyncResponseProcessor};
+use self::{
+    cache::restore_sliding_sync_state,
+    client::{SlidingSyncResponseProcessor, add_missing_state},
+};
 use crate::{Client, Result, config::RequestConfig};
 
 /// The Sliding Sync instance.
@@ -323,6 +326,15 @@ impl SlidingSync {
         let must_process_rooms_response = self.must_process_rooms_response().await;
 
         trace!(yes = must_process_rooms_response, "Must process rooms response?");
+
+        if must_process_rooms_response {
+            add_missing_state(
+                &self.inner.client,
+                &mut sliding_sync_response.rooms,
+                &requested_required_states,
+            )
+            .await;
+        }
 
         // Transform a Sliding Sync Response to a `SyncResponse`.
         //

@@ -1,8 +1,12 @@
-use std::time::Duration;
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use matrix_sdk::{
     Client, Room, RoomState, SlidingSync, SlidingSyncList, SlidingSyncMode, assert_let_timeout,
-    send_queue::RoomSendQueueUpdate, test_utils::mocks::MatrixMockServer,
+    deserialized_responses::RawSyncOrStrippedState, send_queue::RoomSendQueueUpdate,
+    test_utils::mocks::MatrixMockServer,
 };
 #[cfg(feature = "e2e-encryption")]
 use matrix_sdk_common::cross_process_lock::CrossProcessLockConfig;
@@ -10,16 +14,23 @@ use matrix_sdk_test::{async_test, event_factory::EventFactory};
 use ruma::{
     RoomId, UserId, event_id,
     events::{
+        StateEventType,
         direct::DirectEventContent,
-        room::{member::MembershipState, message::RoomMessageEventContent},
+        room::{
+            create::RoomCreateEventContent, member::MembershipState,
+            message::RoomMessageEventContent, name::OriginalSyncRoomNameEvent,
+        },
     },
     room_id, user_id,
 };
 use serde_json::{Value, json};
-use tokio::{task::JoinHandle, time::sleep};
+use tokio::{
+    task::JoinHandle,
+    time::{sleep, timeout},
+};
 use wiremock::{
     Mock, ResponseTemplate,
-    matchers::{method, path_regex},
+    matchers::{body_partial_json, method, path_regex},
 };
 
 /// `stamp` is the position of the invite in the server's event stream.
@@ -370,4 +381,184 @@ async fn test_marking_a_direct_chat_keeps_what_a_sync_brings_meanwhile() {
         .deserialize()
         .unwrap();
     assert_eq!(content.len(), 2);
+}
+
+/// Mock the request for the state of rooms that miss it.
+async fn mock_missing_state(server: &MatrixMockServer, answer: ResponseTemplate) {
+    Mock::given(method("POST"))
+        .and(path_regex("/org.matrix.simplified_msc3575/sync$"))
+        .and(body_partial_json(json!({
+            "conn_id": "missing-state",
+            "room_subscriptions": {
+                "!room:example.org": { "required_state": [["m.room.create", ""]] },
+            },
+        })))
+        .respond_with(answer)
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(server.server())
+        .await;
+}
+
+/// What the server sends for a room that it has only sent as an invite, when
+/// the user has joined since.
+fn only_own_join(own_user_id: &UserId) -> Value {
+    json!({ "required_state": [state_event("m.room.member", own_user_id.as_str(), json!({ "membership": "join" }))] })
+}
+
+fn state_event(event_type: &str, state_key: &str, content: Value) -> Value {
+    json!({
+        "type": event_type,
+        "event_id": format!("${event_type}"),
+        "sender": "@alice:example.org",
+        "origin_server_ts": 1,
+        "state_key": state_key,
+        "content": content,
+    })
+}
+
+/// A client that has synced an invite, and has a list that asks for
+/// `m.room.create`.
+async fn invited_client_with_required_state(server: &MatrixMockServer) -> (Client, SlidingSync) {
+    let client = server.client_builder().build().await;
+    let sliding_sync = client
+        .sliding_sync("rooms")
+        .unwrap()
+        .add_list(
+            SlidingSyncList::builder("all")
+                .sync_mode(SlidingSyncMode::new_selective().add_range(0..=10))
+                .required_state(vec![(StateEventType::RoomCreate, String::new())]),
+        )
+        .build()
+        .await
+        .unwrap();
+    let mut invite = invite(client.user_id().unwrap(), 10);
+    invite["invite_state"].as_array_mut().unwrap().push(json!({
+        "type": "m.room.create",
+        "sender": "@alice:example.org",
+        "state_key": "",
+        "content": { "room_version": "12" },
+    }));
+    sync(server, &sliding_sync, response("1", room_id!("!room:example.org"), invite)).await;
+    (client, sliding_sync)
+}
+
+async fn has_create_event(room: &Room) -> bool {
+    matches!(
+        room.get_state_event_static::<RoomCreateEventContent>().await.unwrap(),
+        Some(RawSyncOrStrippedState::Sync(_))
+    )
+}
+
+fn missing_state() -> ResponseTemplate {
+    let create = state_event("m.room.create", "", json!({ "room_version": "12" }));
+    let room = json!({ "initial": true, "required_state": [create] });
+    response("other", room_id!("!room:example.org"), room)
+}
+
+#[async_test]
+async fn test_missing_state_is_requested_after_a_join() {
+    let server = MatrixMockServer::new().await;
+    let room_id = room_id!("!room:example.org");
+    let (client, sliding_sync) = invited_client_with_required_state(&server).await;
+    let own_user_id = client.user_id().unwrap();
+    let room = client.get_room(room_id).unwrap();
+    server.mock_room_join(room_id).ok().mount().await;
+    room.join().await.unwrap();
+
+    // It fails, and the next response tries again.
+    mock_missing_state(&server, ResponseTemplate::new(500)).await;
+    sync(&server, &sliding_sync, response("2", room_id, only_own_join(own_user_id))).await;
+    assert_eq!(room.state(), RoomState::Joined);
+    assert!(!has_create_event(&room).await);
+
+    mock_missing_state(&server, missing_state()).await;
+    sync(&server, &sliding_sync, response("3", room_id, json!({}))).await;
+    assert!(has_create_event(&room).await);
+
+    // Once is enough.
+    let requests = sync_requests(&server).await;
+    sync(&server, &sliding_sync, response("4", room_id, json!({}))).await;
+    assert_eq!(sync_requests(&server).await, requests + 1);
+}
+
+#[async_test]
+async fn test_missing_state_is_requested_after_a_join_on_another_device() {
+    let server = MatrixMockServer::new().await;
+    let room_id = room_id!("!room:example.org");
+    let (client, sliding_sync) = invited_client_with_required_state(&server).await;
+    let room = client.get_room(room_id).unwrap();
+    assert_eq!(room.state(), RoomState::Invited);
+
+    mock_missing_state(&server, missing_state()).await;
+    let answer = response("2", room_id, only_own_join(client.user_id().unwrap()));
+    sync(&server, &sliding_sync, answer).await;
+    assert_eq!(room.state(), RoomState::Joined);
+    assert!(has_create_event(&room).await);
+}
+
+#[async_test]
+async fn test_missing_state_is_requested_without_what_the_response_has() {
+    let server = MatrixMockServer::new().await;
+    let room_id = room_id!("!room:example.org");
+    let (client, sliding_sync) = invited_client_with_required_state(&server).await;
+    let own_user_id = client.user_id().unwrap();
+    let names = Arc::new(Mutex::new(Vec::new()));
+    client.add_event_handler({
+        let names = names.clone();
+        move |event: OriginalSyncRoomNameEvent| async move {
+            names.lock().unwrap().push(event.content.name);
+        }
+    });
+
+    let name = |name| state_event("m.room.name", "", json!({ "name": name }));
+    let create = state_event("m.room.create", "", json!({ "room_version": "12" }));
+    let state = json!({ "initial": true, "required_state": [create, name("later")] });
+    mock_missing_state(&server, response("other", room_id, state)).await;
+    let mut joined = only_own_join(own_user_id);
+    joined["required_state"].as_array_mut().unwrap().push(name("now"));
+    sync(&server, &sliding_sync, response("2", room_id, joined)).await;
+
+    let room = client.get_room(room_id).unwrap();
+    assert!(has_create_event(&room).await);
+    assert_eq!(room.name().as_deref(), Some("now"));
+    assert_eq!(*names.lock().unwrap(), ["now"]);
+}
+
+#[async_test]
+async fn test_sync_goes_on_when_missing_state_is_requested_in_vain() {
+    let server = MatrixMockServer::new().await;
+    let room_id = room_id!("!room:example.org");
+    let (client, sliding_sync) = invited_client_with_required_state(&server).await;
+    let room = client.get_room(room_id).unwrap();
+
+    // The server doesn't answer.
+    mock_missing_state(&server, missing_state().set_delay(Duration::from_secs(60))).await;
+    let answer = response("2", room_id, only_own_join(client.user_id().unwrap()));
+    timeout(Duration::from_secs(20), sync(&server, &sliding_sync, answer)).await.unwrap();
+    assert_eq!(room.state(), RoomState::Joined);
+    assert!(!has_create_event(&room).await);
+
+    mock_missing_state(&server, missing_state()).await;
+    sync(&server, &sliding_sync, response("3", room_id, json!({}))).await;
+    assert!(has_create_event(&room).await);
+}
+
+#[async_test]
+async fn test_no_state_is_requested_for_invites_and_complete_rooms() {
+    let server = MatrixMockServer::new().await;
+    let room_id = room_id!("!room:example.org");
+    let (client, sliding_sync) = invited_client_with_required_state(&server).await;
+    let own_user_id = client.user_id().unwrap();
+    let requests = sync_requests(&server).await;
+
+    // The invite again, and then a response with the whole state.
+    sync(&server, &sliding_sync, response("2", room_id, invite(own_user_id, 10))).await;
+    let mut complete = only_own_join(own_user_id);
+    complete["initial"] = json!(true);
+    let create = state_event("m.room.create", "", json!({ "room_version": "12" }));
+    complete["required_state"].as_array_mut().unwrap().push(create);
+    sync(&server, &sliding_sync, response("3", room_id, complete)).await;
+    sync(&server, &sliding_sync, response("4", room_id, json!({}))).await;
+    assert_eq!(sync_requests(&server).await, requests + 3);
 }
