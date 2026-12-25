@@ -1939,6 +1939,10 @@ impl Client {
 
     /// Prepare to join a room by ID, by getting the current details about it
     async fn prepare_join_room_by_id(&self, room_id: &RoomId) -> Option<PreJoinRoomInfo> {
+        // A sync shows a new room before it has saved the invite's details.
+        // With the lock, we wait until it has.
+        let _store_guard = self.base_client().state_store_lock().lock().await;
+
         let room = self.get_room(room_id)?;
         let invite_stamp = room.invite_stamp();
 
