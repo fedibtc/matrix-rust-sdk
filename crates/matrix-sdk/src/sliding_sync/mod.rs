@@ -944,8 +944,9 @@ fn is_synapse_incompatible_token_error(error: &crate::Error) -> bool {
         return false;
     };
 
-    message.starts_with("1 validation error for SlidingSyncBody")
-        && message.contains("'extensions.to_device.since' is invalid")
+    // Older versions of Synapse put a line with the number of validation errors
+    // before this.
+    message.contains("'extensions.to_device.since' is invalid")
         && message.contains("(should look like an int)")
 }
 

@@ -126,6 +126,14 @@ Each entry says why Fedi needs the patch, what it changes, and when it can be dr
 - **Change:** holds a lock from the check until the backup is created.
 - **Drop when:** upstream makes the check and the creation one step. It doesn't yet.
 
+### Recognize a new wording of an error of Synapse
+
+The commit that adds this entry
+
+- **Why:** a client that moves from the old sync to sliding sync first sends a token that Synapse doesn't accept there. The SDK recognizes the error by its text and tries again without the token. Newer versions of Synapse, seen with 1.165, leave out the first line of that text, so the sync stopped with the error.
+- **Change:** the first line isn't needed any more.
+- **Drop when:** upstream accepts the new text. It doesn't yet.
+
 ### Back up new room keys at once
 
 The commit that adds this entry
@@ -307,7 +315,7 @@ The commit that adds this entry
 `baa425eed`, `a83884d34`
 
 - **Why:** changes to this fork are checked before they are merged.
-- **Change:** adds a script under `.config` that runs the unit tests of every crate under `crates/`, and the tests in `testing/matrix-sdk-integration-testing` with a local Synapse, with a pinned toolchain. It also checks that the SDK compiles for the web app. Synapse is the version that `coverage.yml` uses: with 1.164 and 1.165, ten of these tests fail.
+- **Change:** adds a script under `.config` that runs the unit tests of every crate under `crates/`, and the tests in `testing/matrix-sdk-integration-testing` with a local Synapse, with a pinned toolchain. It also checks that the SDK compiles for the web app. It uses a newer Synapse than `coverage.yml`, because Fedi's servers do.
 - **Drop when:** never, as long as the fork is maintained.
 
 ### QR login tests that hang

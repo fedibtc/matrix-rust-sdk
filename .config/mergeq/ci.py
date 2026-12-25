@@ -30,8 +30,8 @@ NIX_PACKAGES = (
     f"{NIXPKGS_PIN}#cmake",
     f"{NIXPKGS_PIN}#pkg-config",
     f"{NIXPKGS_PIN}#perl",
-    # 1.117.0, the version that the tests are known to pass with.
-    "github:NixOS/nixpkgs/807e9154dcb16384b1b765ebe9cd2bba2ac287fd#matrix-synapse",
+    # 1.167.1
+    "github:NixOS/nixpkgs/a70507a5bf7d2cf17e49402ec3da4471a4d2867d#matrix-synapse",
 )
 
 # The port is set in synapse.yaml.

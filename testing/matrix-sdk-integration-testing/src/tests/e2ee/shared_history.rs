@@ -107,6 +107,9 @@ async fn test_history_share_on_invite_helper(exclude_insecure_devices: bool) -> 
     // Alice invites Bob to the room
     alice_room.invite_user_by_id(bob.user_id().unwrap()).await?;
 
+    let alice_display_name =
+        alice.account().get_display_name().await?.expect("Alice should have a display name");
+
     // Alice is done. Bob has been invited and the room key bundle should have
     // been sent out. Let's log her out, so we know that this feature works
     // even when the sender device has been deleted (and to reduce the
@@ -161,8 +164,6 @@ async fn test_history_share_on_invite_helper(exclude_insecure_devices: bool) -> 
     // and inspect who forwarded us the keys to decrypt.
 
     let alice_id = alice.user_id().unwrap();
-    let alice_display_name =
-        alice.account().get_display_name().await?.expect("Alice should have a display name");
 
     let bob_timeline = bob_room.timeline().await?;
     bob.sync_once().instrument(bob_span.clone()).await?;

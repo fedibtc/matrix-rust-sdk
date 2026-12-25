@@ -19,6 +19,7 @@ rc_login:
   account: *unlimited
   failed_attempts: *unlimited
 rc_admin_redaction: *unlimited
+rc_room_creation: *unlimited
 rc_joins:
   local: *unlimited
   remote: *unlimited
@@ -27,6 +28,11 @@ rc_invites:
   per_room: *unlimited
   per_user: *unlimited
   per_issuer: *unlimited
+
+# Everyone may publish rooms in the room directory, which was the default before
+# Synapse 1.126.
+room_list_publication_rules:
+  - action: allow
 
 experimental_features:
   msc3266_enabled: true
