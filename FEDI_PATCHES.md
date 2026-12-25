@@ -215,7 +215,7 @@ Each entry says why Fedi needs the patch, what it changes, and when it can be dr
 ### An answered invite doesn't come back
 
 - **Why:** the server can answer a sync before it handles a join, and that answer can arrive after the join has finished. The room then went back to being an invite until the next answer. In that time, messages and calls were refused, a message already waiting to be sent got stuck, and the stored members were lost. A declined invite could come back the same way.
-- **Change:** the client remembers the `bump_stamp` of an invite that it accepted or declined. It reads the stamp before it sends the request. Synapse sends the position of the invite's event there. An invite whose stamp isn't higher than the remembered one was already answered, and is ignored. A new invite has a higher stamp.
+- **Change:** the client remembers the `bump_stamp` of an invite that it accepted or declined. It reads the stamp before it sends the request, and first waits for a sync response that is being processed: a new room is visible before its stamp and the rest of its invite are saved. Synapse sends the position of the invite's event there. An invite whose stamp isn't higher than the remembered one was already answered, and is ignored. A new invite has a higher stamp.
 - **Limit:** an invite that comes without a `bump_stamp`, or to a room that this client didn't know when it joined, still counts. On a server whose stamps don't only grow, a new invite could be ignored.
 - **Drop when:** upstream ignores such invites. It doesn't yet.
 

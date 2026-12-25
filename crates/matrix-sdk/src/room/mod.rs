@@ -409,6 +409,9 @@ impl Room {
     #[doc(alias = "reject_invitation")]
     #[instrument(skip_all, fields(room_id = ?self.inner.room_id()))]
     async fn leave_impl(&self) -> (Result<()>, &Room) {
+        // As before a join, wait until a sync has saved the invite's details.
+        let store_guard = self.client.base_client().state_store_lock().lock().await;
+
         let state = self.state();
         if state == RoomState::Left {
             return (
@@ -425,6 +428,7 @@ impl Room {
         let should_forget = matches!(self.state(), RoomState::Invited);
 
         let invite_stamp = self.invite_stamp();
+        drop(store_guard);
 
         let request = leave_room::v3::Request::new(self.inner.room_id().to_owned());
         let response = self.client.send(request).await;

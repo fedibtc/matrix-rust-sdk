@@ -386,7 +386,7 @@ async fn handle_receipts_extension(
 
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
-    use std::{collections::BTreeMap, ops::Not};
+    use std::{collections::BTreeMap, ops::Not, time::Duration};
 
     use assert_matches::assert_matches;
     use matrix_sdk_base::{
@@ -396,14 +396,14 @@ mod tests {
     use matrix_sdk_test::{async_test, event_factory::EventFactory};
     use ruma::{
         api::client::discovery::get_supported_versions, assign, event_id, room_id, serde::Raw,
-        user_id,
+        uint, user_id,
     };
     use serde_json::json;
-    use tokio::task::yield_now;
+    use tokio::{spawn, task::yield_now, time::sleep};
 
     use super::{Version, VersionBuilder};
     use crate::{
-        SlidingSyncList, SlidingSyncMode,
+        Client, Room, SlidingSyncList, SlidingSyncMode,
         error::Result,
         sliding_sync::{VersionBuilderError, client::SlidingSyncResponseProcessor, http},
         test_utils::{client::MockClientBuilder, mocks::MatrixMockServer},
@@ -800,5 +800,81 @@ mod tests {
 
         // Then the stream gets quiet.
         assert!(room_info_notable_update_stream.is_empty());
+    }
+
+    /// Answer an invite while the sync that brings it is still being processed,
+    /// and get the same invite in the next response.
+    async fn answer_invite_during_its_sync<F: Future<Output = ()> + Send + 'static>(
+        client: &Client,
+        answer: impl FnOnce(Room) -> F,
+    ) {
+        let room_id = room_id!("!r:e.uk");
+        let mut response = http::Response::new("1".to_owned());
+        response.rooms.insert(
+            room_id.to_owned(),
+            assign!(http::response::Room::new(), {
+                bump_stamp: Some(uint!(10)),
+                invite_state: Some(vec![
+                    Raw::new(&json!({
+                        "type": "m.room.member",
+                        "sender": "@alice:e.uk",
+                        "state_key": client.user_id().unwrap(),
+                        "content": { "membership": "invite" },
+                    }))
+                    .unwrap()
+                    .cast_unchecked(),
+                ]),
+            }),
+        );
+        let base_client = client.base_client();
+
+        // The room is there, its details aren't yet.
+        let state_store_guard = base_client.state_store_lock().lock().await;
+        base_client.get_or_create_room(room_id, RoomState::Invited);
+        let answer = spawn(answer(client.get_room(room_id).unwrap()));
+        sleep(Duration::from_millis(200)).await;
+        base_client
+            .process_sliding_sync(
+                &response,
+                &RequestedRequiredStates::default(),
+                &state_store_guard,
+            )
+            .await
+            .unwrap();
+        drop(state_store_guard);
+        answer.await.unwrap();
+
+        base_client.remove_answered_invites(&mut response.rooms);
+        client
+            .process_sliding_sync_test_helper(&response, &RequestedRequiredStates::default())
+            .await
+            .unwrap();
+    }
+
+    #[async_test]
+    async fn test_invite_accepted_during_its_sync_stays_accepted() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        server.mock_room_join(room_id!("!r:e.uk")).ok().mount().await;
+
+        answer_invite_during_its_sync(&client, |room| async move { room.join().await.unwrap() })
+            .await;
+
+        let room = client.get_room(room_id!("!r:e.uk")).unwrap();
+        assert_eq!(room.state(), RoomState::Joined);
+    }
+
+    #[async_test]
+    async fn test_invite_declined_during_its_sync_stays_declined() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        server.mock_room_leave().ok(room_id!("!r:e.uk")).mount().await;
+        server.mock_room_forget().ok().mount().await;
+
+        answer_invite_during_its_sync(&client, |room| async move { room.leave().await.unwrap() })
+            .await;
+
+        let room = client.get_room(room_id!("!r:e.uk"));
+        assert!(room.is_none_or(|room| room.state() == RoomState::Left));
     }
 }
