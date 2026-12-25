@@ -2,6 +2,7 @@ use std::{assert_matches, ops::Not as _, time::Duration};
 
 use anyhow::Result;
 use eyeball::Subscriber;
+use eyeball_im::Vector;
 use futures::FutureExt as _;
 use http::StatusCode;
 use matrix_sdk::{
@@ -554,13 +555,17 @@ async fn test_unread_counts_get_updated_after_decryption() -> TestResult {
     alice2.encryption().recovery().recover(RECOVERY_PASSPHRASE).await?;
     assert_eq!(alice2.encryption().recovery().state(), RecoveryState::Enabled);
 
-    assert_let!(
-        Ok(RoomEventCacheUpdate::UpdateTimelineEvents(diff_update)) = room_updates.recv().await
-    );
+    // The events may be decrypted one after the other, in several updates.
+    let mut events = Vector::from(events);
+    while events.iter().rev().take(2).any(|event| event.kind.is_utd()) {
+        assert_let_timeout!(
+            Duration::from_secs(10),
+            Ok(RoomEventCacheUpdate::UpdateTimelineEvents(diff_update)) = room_updates.recv()
+        );
 
-    let mut events = events.into();
-    for diff in diff_update.diffs {
-        diff.apply(&mut events);
+        for diff in diff_update.diffs {
+            diff.apply(&mut events);
+        }
     }
 
     // Last two events in the room cache should now be decrypted!
