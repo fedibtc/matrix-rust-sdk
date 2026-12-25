@@ -70,7 +70,8 @@ def main() -> int:
     # The integration tests that need a homeserver are in testing/.
     crates = sorted(path.parent.name for path in ROOT.glob("crates/*/Cargo.toml"))
     packages = [arg for crate in crates for arg in ("-p", crate)]
-    features = "testing,bundled-sqlite"
+    # Fedi's app turns on the two experimental features.
+    features = "testing,bundled-sqlite,experimental-push-secrets,experimental-widgets"
     nextest = ["cargo", "nextest", "run", "--locked", *packages, "--features", features]
     run_step("build-unit-tests", [*nextest, "--no-run"], env)
     run_step("unit-tests", [*nextest, "--no-fail-fast"], env)
