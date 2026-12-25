@@ -20,6 +20,7 @@ NIXPKGS_PIN = "github:NixOS/nixpkgs/c555305170f8bdcc9d420912c04cdf3d6d61d08c"
 NIX_PACKAGES = (
     f"{NIXPKGS_PIN}#rustc",
     f"{NIXPKGS_PIN}#cargo",
+    f"{NIXPKGS_PIN}#cargo-nextest",
     f"{NIXPKGS_PIN}#gcc",
     f"{NIXPKGS_PIN}#cmake",
     f"{NIXPKGS_PIN}#pkg-config",
@@ -65,26 +66,14 @@ def main() -> int:
 
     t_start = time.monotonic()
     run_step("rustc-version", ["rustc", "--version"], env)
-    run_step(
-        "cargo-check-sdk-and-ffi",
-        ["cargo", "check", "--locked", "-p", "matrix-sdk", "-p", "matrix-sdk-ffi"],
-        env,
-    )
-    run_step(
-        "cargo-test-matrix-sdk-lib",
-        [
-            "cargo",
-            "test",
-            "--locked",
-            "-p",
-            "matrix-sdk",
-            "--features",
-            "bundled-sqlite",
-            "--lib",
-            "send_queue",
-        ],
-        env,
-    )
+    # Every crate under crates/, whose directories are named after their packages.
+    # The integration tests that need a homeserver are in testing/.
+    crates = sorted(path.parent.name for path in ROOT.glob("crates/*/Cargo.toml"))
+    packages = [arg for crate in crates for arg in ("-p", crate)]
+    features = "testing,bundled-sqlite"
+    nextest = ["cargo", "nextest", "run", "--locked", *packages, "--features", features]
+    run_step("build-unit-tests", [*nextest, "--no-run"], env)
+    run_step("unit-tests", [*nextest, "--no-fail-fast"], env)
     print(f"==> All matrix-rust-sdk CI steps passed in {time.monotonic() - t_start:.1f}s", flush=True)
     return 0
 
