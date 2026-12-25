@@ -1,0 +1,32 @@
+# Added to the config that Synapse generates, for the integration tests.
+# Same settings as in testing/matrix-sdk-integration-testing/assets/ci-start.sh.
+listeners:
+  - port: 8228
+    bind_addresses: ["127.0.0.1"]
+    type: http
+    resources:
+      - names: [client]
+
+enable_registration: true
+enable_registration_without_verification: true
+
+rc_message: &unlimited
+  per_second: 1000
+  burst_count: 1000
+rc_registration: *unlimited
+rc_login:
+  address: *unlimited
+  account: *unlimited
+  failed_attempts: *unlimited
+rc_admin_redaction: *unlimited
+rc_joins:
+  local: *unlimited
+  remote: *unlimited
+rc_3pid_validation: *unlimited
+rc_invites:
+  per_room: *unlimited
+  per_user: *unlimited
+  per_issuer: *unlimited
+
+experimental_features:
+  msc3266_enabled: true
