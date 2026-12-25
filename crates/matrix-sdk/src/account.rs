@@ -1143,14 +1143,21 @@ impl Account {
             Default::default()
         };
 
-        for user_id in user_ids {
-            content.entry(user_id.into()).or_default().push(room_id.to_owned());
-        }
+        let mark = |content: &mut DirectEventContent| {
+            for user_id in user_ids {
+                let rooms = content.entry(user_id.into()).or_default();
+                if !rooms.iter().any(|room| room == room_id) {
+                    rooms.push(room_id.to_owned());
+                }
+            }
+        };
+        mark(&mut content);
 
         // TODO: We should probably save the fact that we need to send this out
         // because otherwise we might end up in a state where we have a DM that
         // isn't marked as one.
         self.set_account_data(content).await?;
+        self.client.base_client().update_direct_rooms(mark).await?;
 
         Ok(())
     }

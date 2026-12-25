@@ -185,6 +185,13 @@ Each entry says why Fedi needs the patch, what it changes, and when it can be dr
 - **Change:** `4084a1195` makes `Room::set_is_direct` read the list from the server, under the lock that `Account::mark_as_dm` uses. `bce458ba7` checks whether the invite is direct before it sends `/join`.
 - **Drop when:** upstream fixes both. It still has both.
 
+### A room marked as direct is one at once
+
+- **Why:** after a direct invite was accepted, `m.direct` was only updated on the server. Until a sync brought it back, the device didn't count the room as a chat with that person, and the app started a second one when the person was opened.
+- **Change:** when the server has accepted a new `m.direct`, `Account::mark_as_dm` and `Room::set_is_direct` make the same change to the copy on the device, and update which rooms are direct. They change that copy and don't replace it, because a sync may have brought something newer.
+- **Limit:** if `m.direct` changes twice while one sync response is on its way, that response can bring the first version, and the second change is missing on the device until the next one.
+- **Drop when:** upstream does this too. It doesn't yet.
+
 ## Sending
 
 ### Don't block new messages while a redaction is sent

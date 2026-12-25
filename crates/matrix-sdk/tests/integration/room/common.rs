@@ -751,6 +751,7 @@ async fn test_is_direct() {
         .await;
 
     room.set_is_direct(true).await.unwrap();
+    assert!(room.direct_targets().contains(User::Bob.as_str()));
 
     // Mock the sync response we should get from the homeserver.
     let f = EventFactory::new();

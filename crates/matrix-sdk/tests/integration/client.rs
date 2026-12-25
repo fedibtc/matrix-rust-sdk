@@ -573,6 +573,10 @@ async fn test_marking_room_as_dm() {
         .await
         .expect("We should be able to mark the room as a DM");
 
+    // The client knows it without a sync.
+    let room = client.get_room(&DEFAULT_TEST_ROOM_ID).unwrap();
+    assert!(room.direct_targets().contains(bob.as_str()));
+
     server.verify().await;
 }
 
