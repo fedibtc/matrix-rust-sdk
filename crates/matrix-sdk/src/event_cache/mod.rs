@@ -565,6 +565,21 @@ impl EventCache {
         self.inner.clear_all_rooms().await
     }
 
+    /// Whether a back-pagination has reached the start of the room, as the
+    /// server knows it. It doesn't load the room.
+    pub(crate) async fn has_paginated_to_start(&self, room_id: &RoomId) -> bool {
+        let Some(room_event_cache) =
+            self.inner.by_room.read().await.get(room_id).map(|caches| caches.room().clone())
+        else {
+            return false;
+        };
+
+        match room_event_cache.state().read().await {
+            Ok(state) => state.has_paginated_to_start(),
+            Err(_) => false,
+        }
+    }
+
     /// Subscribe to room _generic_ updates.
     ///
     /// If one wants to listen what has changed in a specific room for example,
@@ -898,7 +913,7 @@ mod tests {
         JoinedRoomBuilder, SyncResponseBuilder, async_test, event_factory::EventFactory,
     };
     use ruma::{event_id, room_id, user_id};
-    use tokio::time::sleep;
+    use tokio::time::{sleep, timeout};
 
     use super::{EventCacheError, RoomEventCacheGenericUpdate};
     use crate::test_utils::{
@@ -1254,5 +1269,25 @@ mod tests {
 
         // Creating room B's caches again works.
         event_cache.room(room_id_b).await.unwrap();
+    }
+
+    /// Listening to a room must not wait for the event cache: a sync listens to
+    /// new rooms while it holds the lock of the state store, and the event
+    /// cache takes that lock while it holds its own.
+    #[async_test]
+    async fn test_listening_to_a_room_does_not_wait_for_the_event_cache() {
+        let room_id = room_id!("!r0");
+        let client = logged_in_client(None).await;
+        client.base_client().get_or_create_room(room_id, RoomState::Joined);
+
+        let event_cache = client.event_cache().unwrap();
+        let (room_event_cache, _drop_handles) = event_cache.room(room_id).await.unwrap();
+        let latest_events = client.latest_events().await.unwrap();
+
+        let _event_cache_lock = room_event_cache.state().write().await.unwrap();
+        timeout(Duration::from_secs(5), latest_events.listen_to_room(room_id))
+            .await
+            .expect("listening to a room waits for the event cache")
+            .unwrap();
     }
 }

@@ -245,6 +245,14 @@ Each entry says why Fedi needs the patch, what it changes, and when it can be dr
 - **Change:** continues the search in the stored events, until a gap or the start of the room.
 - **Drop when:** the base includes upstream `8d5b7e225` and `3176d4cc7`, from which these were picked. Upstream also limits the search to a number of stored chunks (`8de215a0a`), which this fork does not have.
 
+### Latest event that the server has deleted
+
+The commit that adds this entry
+
+- **Why:** a store update or a cleared cache empties the stored events of a room, but not its latest event, which is stored elsewhere. If the server has deleted the message in the meantime, the room list showed it forever, while the opened room was empty.
+- **Change:** once a pagination has reached the start of the room, as the server knows it, a latest event that isn't among the room's events is erased. Before, a pagination that found nothing didn't recompute the latest event, and an event that can't be the latest one was enough to keep the old value. Only a pagination tells: without one, the server may still have the message, even if the stored events have no gap. A room that sync hasn't mentioned since the start isn't listened to: the app has to call `LatestEvents::listen_to_room` when it opens one.
+- **Drop when:** upstream erases such a latest event.
+
 ### Outdated pagination overwrites the status
 
 `cd73ecace`

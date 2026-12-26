@@ -110,6 +110,12 @@ pub struct RoomEventCacheState {
     /// timeline events.
     waited_for_initial_prev_token: bool,
 
+    /// Whether the server has told us, in a back-pagination, that nothing
+    /// precedes the events we know. An absence of gap doesn't tell it: once the
+    /// events have been cleared, a sync can bring new ones without a gap.
+    /// It isn't stored, and we reset it upon clearing the timeline events.
+    has_paginated_to_start: bool,
+
     /// A handle for subscribers.
     subscribers_handle: SubscribersHandle,
 
@@ -206,6 +212,7 @@ impl RoomEventCacheState {
             linked_chunk_update_sender,
             room_version_rules,
             waited_for_initial_prev_token: false,
+            has_paginated_to_start: false,
             subscribers_handle: Default::default(),
             back_pagination_queue,
             on_batch_persisted,
@@ -215,6 +222,12 @@ impl RoomEventCacheState {
     /// Return a read-only reference to the underlying room linked chunk.
     pub fn room_linked_chunk(&self) -> &EventLinkedChunk {
         &self.room_linked_chunk
+    }
+
+    /// Whether a back-pagination has reached the start of the room, as the
+    /// server knows it.
+    pub fn has_paginated_to_start(&self) -> bool {
+        self.has_paginated_to_start
     }
 
     /// Return the events our user has sent, that neither a sync nor a
@@ -323,7 +336,7 @@ impl<'a> StateLockReadGuard<'a, RoomEventCacheState> {
             prev_chunk_id = chunk.identifier;
         }
 
-        Ok(RFindMapOutcome::ReachedStart)
+        Ok(RFindMapOutcome::ReachedStart { is_confirmed: self.state.has_paginated_to_start })
     }
 
     #[cfg(test)]
@@ -348,6 +361,12 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         &mut self.state.waited_for_initial_prev_token
     }
 
+    /// Remember that the server has told us that nothing precedes the events we
+    /// know.
+    pub fn set_has_paginated_to_start(&mut self) {
+        self.state.has_paginated_to_start = true;
+    }
+
     /// See documentation of [`find_event`].
     pub async fn find_event(
         &self,
@@ -366,6 +385,9 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         &mut self,
         preprocessing: ReloadPreprocessing,
     ) -> Result<Vec<VectorDiff<Event>>, EventCacheError> {
+        // The stored events may not be the ones we knew.
+        self.state.has_paginated_to_start = false;
+
         match preprocessing {
             ReloadPreprocessing::ForgetAll => {
                 // Clear the `LinkedChunk` and broadcast the updates to the
@@ -465,6 +487,7 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
             // initial prev-batch token, and indicate that we're not at the
             // start of the timeline, since we don't know about that anymore.
             self.state.waited_for_initial_prev_token = false;
+            self.state.has_paginated_to_start = false;
 
             // Note: this may cancel an ongoing pagination.
             self.state

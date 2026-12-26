@@ -115,10 +115,31 @@ impl LatestEvent {
         }
 
         let current_event = self.current_value.get().await;
+        // Restored from the store: the buffer above is empty after a restart.
+        let unsent_at = match &current_event {
+            LatestEventValue::LocalIsSending(value)
+            | LatestEventValue::LocalCannotBeSent(value) => Some(value.timestamp),
+            _ => None,
+        };
         let (new_value, need_more_events) =
             Builder::new_remote(room_event_cache, current_event, own_user_id, power_levels).await;
 
         trace!(value = ?new_value, ?need_more_events, "Computed a remote `LatestEventValue`");
+
+        // The event cache doesn't know the unsent events, so it can't tell that
+        // one of them is gone. Only the send queue can. A newer event still
+        // takes its place.
+        if let Some(unsent_at) = unsent_at {
+            let is_newer = matches!(
+                &new_value,
+                Some(LatestEventValue::Remote(event))
+                    if event.timestamp().is_some_and(|timestamp| timestamp > unsent_at)
+            );
+
+            if !is_newer {
+                return need_more_events;
+            }
+        }
 
         if let Some(new_value) = new_value {
             self.update(new_value).await;
