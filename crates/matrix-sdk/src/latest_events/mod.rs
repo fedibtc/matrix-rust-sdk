@@ -303,6 +303,13 @@ impl RegisteredRooms {
             if is_latest_event_value_none {
                 let _ = latest_event_queue_sender
                     .send(LatestEventQueueUpdate::EventCache { room_id: room_id.to_owned() });
+            } else {
+                // The restored value may be gone from the room. Don't look at
+                // the event cache here: the caller may hold the lock of the
+                // state store, which is taken after the locks of the event
+                // cache elsewhere.
+                let _ = latest_event_queue_sender
+                    .send(LatestEventQueueUpdate::RestoredValue { room_id: room_id.to_owned() });
             }
         }
 
@@ -434,6 +441,13 @@ impl RegisteredRooms {
 /// to deal with.
 #[derive(Debug)]
 enum LatestEventQueueUpdate {
+    /// We have started to listen to a room, with a latest event value restored
+    /// from the store.
+    RestoredValue {
+        /// The ID of the room.
+        room_id: OwnedRoomId,
+    },
+
     /// An update from the [`EventCache`] happened.
     EventCache {
         /// The ID of the room that has triggered the update.
@@ -619,6 +633,24 @@ async fn compute_latest_events(
 
     for latest_event_queue_update in latest_event_queue_updates {
         match latest_event_queue_update {
+            LatestEventQueueUpdate::RestoredValue { room_id } => {
+                // The room may have been back-paginated to its start before we
+                // listened to it, such as when it's opened right after a
+                // search. No other update will tell that the restored value
+                // isn't in the room anymore.
+                if !registered_rooms.event_cache.has_paginated_to_start(room_id).await {
+                    continue;
+                }
+
+                let ControlFlow::Break(mut room_latest_events) =
+                    room_latest_events_write_guard(registered_rooms, room_id).await
+                else {
+                    continue;
+                };
+
+                room_latest_events.update_with_event_cache().await;
+            }
+
             LatestEventQueueUpdate::EventCache { room_id } => {
                 let ControlFlow::Break(mut room_latest_events) =
                     room_latest_events_write_guard(registered_rooms, room_id).await
@@ -1430,6 +1462,12 @@ mod tests {
             assert_matches!(
                 room_latest_events.read().await.for_room().get().await,
                 LatestEventValue::LocalIsSending(_)
+            );
+            assert_matches!(
+                latest_event_queue_receiver.recv().await,
+                Some(LatestEventQueueUpdate::RestoredValue { room_id }) => {
+                    assert_eq!(room_id, room_id_1);
+                }
             );
             assert!(latest_event_queue_receiver.is_empty());
         }

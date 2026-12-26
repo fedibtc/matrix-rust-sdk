@@ -358,6 +358,8 @@ impl PaginatedCache for Arc<RoomEventCacheInner> {
             return Ok(None);
         }
 
+        let server_reached_start = new_token.is_none();
+
         // Check that the previous token still exists; otherwise it's a sign
         // that the room's timeline has been cleared.
         let prev_gap_id = if let Some(token) = prev_token {
@@ -438,6 +440,10 @@ impl PaginatedCache for Arc<RoomEventCacheInner> {
             &topo_ordered_events,
         );
 
+        if server_reached_start {
+            state.set_has_paginated_to_start();
+        }
+
         // Update the store.
         state.propagate_changes().await?;
 
@@ -465,6 +471,13 @@ impl PaginatedCache for Arc<RoomEventCacheInner> {
                 }),
                 Some(RoomEventCacheGenericUpdate { room_id: self.room_id.clone() }),
             );
+        } else if server_reached_start {
+            // No event has changed, but the latest event may be one that the
+            // server doesn't have anymore, which is only known now.
+            let _ = self
+                .update_sender
+                .generic_update_sender()
+                .send(RoomEventCacheGenericUpdate { room_id: self.room_id.clone() });
         }
 
         Ok(Some(BackPaginationOutcome { events, reached_start }))

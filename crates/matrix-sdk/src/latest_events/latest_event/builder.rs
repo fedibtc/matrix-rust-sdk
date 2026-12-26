@@ -72,6 +72,10 @@ impl Builder {
         let mut room_has_been_emptied = true;
         let mut current_value_must_be_erased = false;
 
+        // Whether the current value is among the scanned events.
+        let current_event_id = current_event.event_id();
+        let mut current_value_is_known = false;
+
         // Track the most recent edit for each event.
         let mut latest_edit_for_event: HashMap<OwnedEventId, TimelineEvent> = HashMap::new();
 
@@ -86,10 +90,11 @@ impl Builder {
             .rfind_map_event_until_gap_by(find_sent_event, |event| {
                 // At least one event lives in-memory: we consider the room is not empty.
                 room_has_been_emptied = false;
+                current_value_is_known |= event.event_id() == current_event_id.as_deref();
 
                 match filter_timeline_event(
                     event,
-                    current_event.event_id().as_ref(),
+                    current_event_id.as_ref(),
                     own_user_id,
                     power_levels,
                 ) {
@@ -152,7 +157,20 @@ impl Builder {
                 return (Some(value), NeedMoreEvents::No);
             }
             Ok(RFindMapOutcome::ReachedGap) => NeedMoreEvents::Yes,
-            Ok(RFindMapOutcome::ReachedStart) => NeedMoreEvents::No,
+            Ok(RFindMapOutcome::ReachedStart { is_confirmed }) => {
+                // The room is fully known and doesn't have the current value
+                // anymore: the server has deleted it, as its retention policy
+                // does with old messages, and it isn't stored on this device
+                // either.
+                if is_confirmed
+                    && !current_value_is_known
+                    && matches!(current_event, LatestEventValue::Remote(_))
+                {
+                    current_value_must_be_erased = true;
+                }
+
+                NeedMoreEvents::No
+            }
             Err(err) => {
                 error!("Failed to look for a latest event candidate: {err}");
                 NeedMoreEvents::No

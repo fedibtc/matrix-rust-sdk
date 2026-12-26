@@ -347,7 +347,7 @@ mod tests {
 
     use assert_matches::assert_matches;
     use matrix_sdk_base::{
-        RoomState,
+        RoomInfoNotableUpdateReasons, RoomState,
         cross_process_lock::CrossProcessLockConfig,
         event_cache::{
             Gap,
@@ -358,7 +358,8 @@ mod tests {
     };
     use matrix_sdk_test::{JoinedRoomBuilder, async_test, event_factory::EventFactory};
     use ruma::{
-        EventId, RoomId, event_id, events::room::message::RoomMessageEventContent, room_id, user_id,
+        EventId, MilliSecondsSinceUnixEpoch, RoomId, event_id,
+        events::room::message::RoomMessageEventContent, room_id, user_id,
     };
     use tokio::time::timeout;
 
@@ -366,7 +367,7 @@ mod tests {
     use crate::{
         Client, assert_let_timeout,
         event_cache::RoomEventCache,
-        latest_events::LatestEventValue,
+        latest_events::{LatestEventValue, local_room_message},
         room::WeakRoom,
         test_utils::mocks::{MatrixMockServer, RoomMessagesResponseTemplate},
     };
@@ -623,6 +624,238 @@ mod tests {
             Some(event_id!("$X")),
             "the paginated event didn't become the latest event"
         );
+    }
+
+    /// The latest event of a room whose stored events are gone, as after an
+    /// update of the store, and whose messages the server has deleted, stays
+    /// until a pagination reaches the start of the room.
+    #[async_test]
+    async fn test_update_with_event_cache_erases_an_event_the_room_no_longer_has() {
+        let room_id = room_id!("!r0");
+        let f = EventFactory::new().room(room_id).sender(user_id!("@bob:example.org"));
+
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+
+        server
+            .sync_room(
+                &client,
+                JoinedRoomBuilder::new(room_id)
+                    .add_timeline_event(f.text_msg("hello").event_id(event_id!("$1"))),
+            )
+            .await;
+
+        let event_cache = client.event_cache().unwrap();
+        let (room_event_cache, _drop_handles) = event_cache.room(room_id).await.unwrap();
+
+        let weak_room = WeakRoom::new(client.downgrade(), room_id.to_owned());
+        let room_latest_events = RoomLatestEvents::new(weak_room, event_cache);
+        room_latest_events.write().await.update_with_event_cache().await;
+
+        event_cache.clear_all_rooms().await.unwrap();
+
+        // An event that can't be the latest one arrives, without a gap. The
+        // server may still have the message.
+        server
+            .sync_room(
+                &client,
+                JoinedRoomBuilder::new(room_id)
+                    .add_timeline_event(f.room_topic("topic").event_id(event_id!("$2"))),
+            )
+            .await;
+        room_latest_events.write().await.update_with_event_cache().await;
+        assert_eq!(
+            room_latest_events.read().await.for_room().get().await.event_id().as_deref(),
+            Some(event_id!("$1")),
+            "the latest event was erased although the server may still have it"
+        );
+
+        // Another one, after a gap, and nothing the server has in the gap can
+        // be the latest event.
+        server
+            .mock_room_messages()
+            .match_from("gap")
+            .ok(RoomMessagesResponseTemplate::default()
+                .events(vec![f.room_name("name").event_id(event_id!("$0"))]))
+            .mount()
+            .await;
+        server
+            .sync_room(
+                &client,
+                JoinedRoomBuilder::new(room_id)
+                    .set_timeline_limited()
+                    .set_timeline_prev_batch("gap")
+                    .add_timeline_event(f.room_topic("topic 2").event_id(event_id!("$3"))),
+            )
+            .await;
+        room_latest_events.write().await.update_with_event_cache().await;
+        assert!(room_latest_events.read().await.for_room().get().await.event_id().is_some());
+
+        room_event_cache.pagination().run_backwards_once(30).await.unwrap();
+        room_latest_events.write().await.update_with_event_cache().await;
+        assert_matches!(
+            room_latest_events.read().await.for_room().get().await,
+            LatestEventValue::None
+        );
+    }
+
+    /// The same, when the server has nothing at all: opening the room, which
+    /// paginates it, is enough to erase its latest event.
+    #[async_test]
+    async fn test_latest_event_is_erased_when_a_pagination_finds_nothing() {
+        let room_id = room_id!("!r0");
+        let f = EventFactory::new().room(room_id).sender(user_id!("@bob:example.org"));
+
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+
+        // As after an update of the store: the latest event is known, and its
+        // room has no stored events.
+        client
+            .base_client()
+            .get_or_create_room(room_id, RoomState::Joined)
+            .update_and_save_room_info(|mut info| {
+                info.set_latest_event(LatestEventValue::Remote(
+                    f.text_msg("hello").event_id(event_id!("$1")).into_event(),
+                ));
+                (info, RoomInfoNotableUpdateReasons::LATEST_EVENT)
+            })
+            .await
+            .unwrap();
+
+        let event_cache = client.event_cache().unwrap();
+        let (room_event_cache, _drop_handles) = event_cache.room(room_id).await.unwrap();
+
+        let latest_events = client.latest_events().await.unwrap();
+        let mut latest_event =
+            latest_events.listen_and_subscribe_to_room(room_id).await.unwrap().unwrap();
+        assert_matches!(latest_event.next_now().await, LatestEventValue::Remote(_));
+
+        server.mock_room_messages().ok(RoomMessagesResponseTemplate::default()).mount().await;
+        room_event_cache.pagination().run_backwards_once(30).await.unwrap();
+
+        assert_let_timeout!(Some(LatestEventValue::None) = latest_event.next());
+        assert_matches!(client.get_room(room_id).unwrap().latest_event(), LatestEventValue::None);
+    }
+
+    /// The same, when nobody listened to the room yet when it was paginated.
+    #[async_test]
+    async fn test_latest_event_is_erased_when_a_pagination_found_nothing_earlier() {
+        let room_id = room_id!("!r0");
+        let f = EventFactory::new().room(room_id).sender(user_id!("@bob:example.org"));
+
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+
+        // As after an update of the store: the latest event is known, and its
+        // room has no stored events.
+        client
+            .base_client()
+            .get_or_create_room(room_id, RoomState::Joined)
+            .update_and_save_room_info(|mut info| {
+                info.set_latest_event(LatestEventValue::Remote(
+                    f.text_msg("hello").event_id(event_id!("$1")).into_event(),
+                ));
+                (info, RoomInfoNotableUpdateReasons::LATEST_EVENT)
+            })
+            .await
+            .unwrap();
+
+        let event_cache = client.event_cache().unwrap();
+        let (room_event_cache, _drop_handles) = event_cache.room(room_id).await.unwrap();
+
+        server.mock_room_messages().ok(RoomMessagesResponseTemplate::default()).mount().await;
+        room_event_cache.pagination().run_backwards_once(30).await.unwrap();
+
+        let latest_events = client.latest_events().await.unwrap();
+        let mut latest_event =
+            latest_events.listen_and_subscribe_to_room(room_id).await.unwrap().unwrap();
+        if !latest_event.next_now().await.is_none() {
+            assert_let_timeout!(Some(LatestEventValue::None) = latest_event.next());
+        }
+    }
+
+    /// A pagination that finds nothing says nothing about a message that
+    /// couldn't be sent, and was restored after a restart.
+    #[async_test]
+    async fn test_unsent_latest_event_is_kept_when_a_pagination_finds_nothing() {
+        let room_id = room_id!("!r0");
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+
+        client
+            .base_client()
+            .get_or_create_room(room_id, RoomState::Joined)
+            .update_and_save_room_info(|mut info| {
+                info.set_latest_event(LatestEventValue::LocalCannotBeSent(local_room_message(
+                    "unsent",
+                )));
+                (info, RoomInfoNotableUpdateReasons::LATEST_EVENT)
+            })
+            .await
+            .unwrap();
+
+        let event_cache = client.event_cache().unwrap();
+        let (room_event_cache, _drop_handles) = event_cache.room(room_id).await.unwrap();
+
+        let weak_room = WeakRoom::new(client.downgrade(), room_id.to_owned());
+        let room_latest_events = RoomLatestEvents::new(weak_room, event_cache);
+
+        server.mock_room_messages().ok(RoomMessagesResponseTemplate::default()).mount().await;
+        room_event_cache.pagination().run_backwards_once(30).await.unwrap();
+        room_latest_events.write().await.update_with_event_cache().await;
+
+        assert_matches!(
+            room_latest_events.read().await.for_room().get().await,
+            LatestEventValue::LocalCannotBeSent(_)
+        );
+    }
+
+    /// The same, when the room has an older message: it doesn't take the place
+    /// of the unsent one, and a newer one does.
+    #[async_test]
+    async fn test_unsent_latest_event_is_only_replaced_by_a_newer_event() {
+        let room_id = room_id!("!r0");
+        let f = EventFactory::new().room(room_id).sender(user_id!("@bob:example.org"));
+
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+
+        let unsent = local_room_message("unsent");
+        let unsent_at = u64::from(unsent.timestamp.get());
+        client
+            .base_client()
+            .get_or_create_room(room_id, RoomState::Joined)
+            .update_and_save_room_info(|mut info| {
+                info.set_latest_event(LatestEventValue::LocalCannotBeSent(unsent));
+                (info, RoomInfoNotableUpdateReasons::LATEST_EVENT)
+            })
+            .await
+            .unwrap();
+
+        let event_cache = client.event_cache().unwrap();
+        let weak_room = WeakRoom::new(client.downgrade(), room_id.to_owned());
+        let room_latest_events = RoomLatestEvents::new(weak_room, event_cache);
+
+        // Sync brings the messages, and each one is followed by an update.
+        for (event_id, timestamp, replaces) in
+            [(event_id!("$old"), unsent_at - 1, false), (event_id!("$new"), unsent_at + 1, true)]
+        {
+            server
+                .sync_room(
+                    &client,
+                    JoinedRoomBuilder::new(room_id).add_timeline_event(
+                        f.text_msg("hello")
+                            .server_ts(MilliSecondsSinceUnixEpoch(timestamp.try_into().unwrap()))
+                            .event_id(event_id),
+                    ),
+                )
+                .await;
+            room_latest_events.write().await.update_with_event_cache().await;
+
+            let latest_event = room_latest_events.read().await.for_room().get().await;
+            assert_eq!(matches!(latest_event, LatestEventValue::Remote(_)), replaces);
+        }
     }
 
     /// An edit of an event that's not in memory anymore still edits the latest

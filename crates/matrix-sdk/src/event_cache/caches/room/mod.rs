@@ -72,8 +72,12 @@ pub(crate) enum RFindMapOutcome<O> {
     /// No event matched before a gap: there may be more events to fetch.
     ReachedGap,
 
-    /// No event matched, all the way to the start of the room.
-    ReachedStart,
+    /// No event matched among all the events we know, and there is no gap.
+    ReachedStart {
+        /// Whether the server has told us that this is the start of the room.
+        /// Otherwise it may have older events.
+        is_confirmed: bool,
+    },
 }
 
 /// A subset of an event cache, for a room.
