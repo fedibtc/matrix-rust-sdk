@@ -53,6 +53,7 @@ mod decryption;
 mod echo;
 mod edit;
 mod focus_event;
+mod ignored_users;
 mod location;
 mod media;
 mod pagination;

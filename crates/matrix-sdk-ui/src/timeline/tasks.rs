@@ -20,8 +20,8 @@ use eyeball::Subscriber as EyeballSubscriber;
 use eyeball_im::VectorDiff;
 use matrix_sdk::{
     event_cache::{
-        EventFocusThreadMode, EventFocusedCache, EventsOrigin, PinnedEventsCache, RoomEventCache,
-        RoomEventCacheUpdate, Subscriber, ThreadEventCache, ThreadEventCacheUpdate,
+        EventFocusThreadMode, EventFocusedCache, EventsOrigin, PaginationStatus, PinnedEventsCache,
+        RoomEventCache, RoomEventCacheUpdate, Subscriber, ThreadEventCache, ThreadEventCacheUpdate,
         TimelineVectorDiffs,
     },
     send_queue::RoomSendQueueUpdate,
@@ -285,6 +285,18 @@ pub(in crate::timeline) async fn room_event_cache_updates_task(
                     // Only handle the remote aggregation for an event-focused
                     // timeline.
                     timeline_controller.handle_remote_aggregations(diffs, origin).await;
+                }
+
+                if has_clear
+                    && matches!(timeline_focus, TimelineFocus::Live { .. })
+                    && matches!(
+                        room_event_cache.pagination().status().get(),
+                        PaginationStatus::Idle { hit_timeline_start: true }
+                    )
+                {
+                    // The timeline is cleared, but the event cache still has
+                    // all the events of the room.
+                    timeline_controller.insert_timeline_start_if_missing().await;
                 }
 
                 if has_clear {

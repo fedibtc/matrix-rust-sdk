@@ -41,6 +41,7 @@ use tracing::{debug, error};
 use super::NeedMoreEvents;
 use crate::{
     Room,
+    client::is_from_ignored_user,
     event_cache::{RFindMapOutcome, RoomEventCache},
     room::Invite,
     send_queue::RoomSendQueueUpdate,
@@ -72,6 +73,14 @@ impl Builder {
         let mut room_has_been_emptied = true;
         let mut current_value_must_be_erased = false;
 
+        // The events of the ignored users are hidden, but they are in the Event
+        // Cache.
+        let ignored_users = room_event_cache.ignored_users();
+        let current_value_is_ignored = matches!(
+            &current_event,
+            LatestEventValue::Remote(event) if is_from_ignored_user(event.raw(), &ignored_users)
+        );
+
         // Whether the current value is among the scanned events.
         let current_event_id = current_event.event_id();
         let mut current_value_is_known = false;
@@ -91,6 +100,10 @@ impl Builder {
                 // At least one event lives in-memory: we consider the room is not empty.
                 room_has_been_emptied = false;
                 current_value_is_known |= event.event_id() == current_event_id.as_deref();
+
+                if is_from_ignored_user(event.raw(), &ignored_users) {
+                    return None;
+                }
 
                 match filter_timeline_event(
                     event,
@@ -177,8 +190,9 @@ impl Builder {
             }
         };
 
-        // When the room has been emptied, we must erase any previous value.
-        if room_has_been_emptied {
+        // When the room has been emptied, or when the sender is now ignored, we
+        // must erase any previous value.
+        if room_has_been_emptied || current_value_is_ignored {
             current_value_must_be_erased = true;
         }
 

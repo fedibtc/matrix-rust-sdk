@@ -25,12 +25,13 @@ use matrix_sdk_base::{RoomInfo, crypto::types::events::CryptoContextInfo};
 use ruma::{
     EventId, OwnedEventId, OwnedTransactionId, OwnedUserId, RoomId, UserId,
     events::{
-        AnyMessageLikeEventContent,
+        AnyMessageLikeEventContent, AnySyncTimelineEvent,
         fully_read::FullyReadEventContent,
         receipt::{Receipt, ReceiptThread, ReceiptType},
         relation::RelationType,
     },
     room_version_rules::RoomVersionRules,
+    serde::Raw,
 };
 use tracing::error;
 
@@ -103,6 +104,10 @@ pub(super) trait RoomDataProvider:
     fn own_user_id(&self) -> &UserId;
     fn room_version_rules(&self) -> RoomVersionRules;
 
+    /// Whether an event must be hidden because the current user ignores its
+    /// sender.
+    fn is_from_ignored_user(&self, event: &Raw<AnySyncTimelineEvent>) -> bool;
+
     fn crypto_context_info(&self)
     -> impl Future<Output = CryptoContextInfo> + SendOutsideWasm + '_;
 
@@ -172,6 +177,10 @@ impl RoomDataProvider for Room {
 
     fn room_version_rules(&self) -> RoomVersionRules {
         (**self).clone_info().room_version_rules_or_default()
+    }
+
+    fn is_from_ignored_user(&self, event: &Raw<AnySyncTimelineEvent>) -> bool {
+        self.client().is_from_ignored_user(event)
     }
 
     async fn crypto_context_info(&self) -> CryptoContextInfo {

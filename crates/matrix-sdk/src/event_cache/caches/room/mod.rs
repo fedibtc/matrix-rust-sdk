@@ -129,6 +129,15 @@ impl RoomEventCache {
         &self.inner.own_user_id
     }
 
+    /// The users ignored by the current user.
+    pub(crate) fn ignored_users(&self) -> Vec<OwnedUserId> {
+        self.inner
+            .weak_room
+            .get()
+            .map(|room| room.client().base_client().ignored_users())
+            .unwrap_or_default()
+    }
+
     /// Get the weak room of this [`RoomEventCache`].
     pub(super) fn weak_room(&self) -> &WeakRoom {
         &self.inner.weak_room

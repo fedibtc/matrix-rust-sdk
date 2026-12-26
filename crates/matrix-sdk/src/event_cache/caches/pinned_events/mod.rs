@@ -424,6 +424,11 @@ impl<'a> StateLockWriteGuard<'a, PinnedEventsCacheState> {
 }
 
 impl PinnedEventsCacheState {
+    /// Return a read-only reference to the underlying linked chunk.
+    pub fn linked_chunk(&self) -> &EventLinkedChunk {
+        &self.chunk
+    }
+
     /// Return a list of the current event IDs in this linked chunk.
     pub(super) fn current_event_ids(&self) -> Vec<OwnedEventId> {
         self.chunk

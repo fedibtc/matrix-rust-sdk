@@ -138,7 +138,7 @@ async fn test_thread_contains_its_root_event() {
 }
 
 #[async_test]
-async fn test_ignored_user_empties_threads() {
+async fn test_ignored_user_keeps_the_events_of_threads() {
     let server = MatrixMockServer::new().await;
     let client = client_with_threading_support(&server).await;
 
@@ -194,21 +194,19 @@ async fn test_ignored_user_empties_threads() {
         })
         .await;
 
-    // We do receive a clear.
+    // We do receive all the events again, so that the observers can hide the
+    // ones of `dexter`: none is removed.
     {
         assert_let_timeout!(
             Ok(ThreadEventCacheUpdate::UpdateTimelineEvents(TimelineVectorDiffs { diffs, .. })) =
                 thread_stream.recv()
         );
-        assert_eq!(diffs.len(), 1);
+        assert_eq!(diffs.len(), 2);
         assert_let!(VectorDiff::Clear = &diffs[0]);
-
-        // The thread summary is cleared too.
-        assert_let_timeout!(
-            Ok(ThreadEventCacheUpdate::UpdateSummary(thread_summary)) = thread_stream.recv()
-        );
-        assert_eq!(thread_summary.num_replies, 0);
-        assert!(thread_summary.latest_reply.is_none());
+        assert_let!(VectorDiff::Append { values: events } = &diffs[1]);
+        assert_eq!(events.len(), 2);
+        assert_event_matches_msg(&events[0], "hey there");
+        assert_event_matches_msg(&events[1], "hoy!");
     }
 
     // Receiving new events still works.
@@ -243,7 +241,7 @@ async fn test_ignored_user_empties_threads() {
             Ok(ThreadEventCacheUpdate::UpdateSummary(summary)) = thread_stream.recv()
         );
         assert_eq!(summary.latest_reply.as_deref(), Some(third_reply_event_id));
-        assert_eq!(summary.num_replies, 1);
+        assert_eq!(summary.num_replies, 3);
     }
 
     // That's all, folks!

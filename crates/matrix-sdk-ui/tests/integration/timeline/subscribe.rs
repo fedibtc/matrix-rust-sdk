@@ -215,10 +215,18 @@ async fn test_timeline_is_reset_when_a_user_is_ignored_or_unignored() {
         .await;
 
     assert_let_timeout!(Some(timeline_updates) = timeline_stream.next());
-    assert_eq!(timeline_updates.len(), 1);
 
-    // The timeline has been emptied.
+    // The timeline is built again, without the message of Bob.
     assert_let!(VectorDiff::Clear = &timeline_updates[0]);
+    let shown_event_ids = async || {
+        let items = timeline.items().await;
+        items
+            .iter()
+            .filter_map(|item| Some(item.as_event()?.event_id()?.to_owned()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(shown_event_ids().await, [first_event_id, third_event_id]);
+    assert_pending!(timeline_stream);
 
     let fourth_event_id = event_id!("$YTQwYl2pl4");
     let fifth_event_id = event_id!("$YTQwYl2pl5");
@@ -235,23 +243,28 @@ async fn test_timeline_is_reset_when_a_user_is_ignored_or_unignored() {
         )
         .await;
 
-    assert_let_timeout!(Some(timeline_updates) = timeline_stream.next());
-    assert_eq!(timeline_updates.len(), 4);
-
     // Timeline receives events as before.
-    assert_let!(VectorDiff::PushBack { value } = &timeline_updates[0]);
-    assert_eq!(value.as_event().unwrap().event_id(), Some(fourth_event_id));
-
-    assert_let!(VectorDiff::Set { index: 0, value } = &timeline_updates[1]);
-    assert_eq!(value.as_event().unwrap().event_id(), Some(fourth_event_id));
-
-    assert_let!(VectorDiff::PushBack { value } = &timeline_updates[2]);
-    assert_eq!(value.as_event().unwrap().event_id(), Some(fifth_event_id));
-
-    assert_let!(VectorDiff::PushFront { value } = &timeline_updates[3]);
-    assert!(value.is_date_divider());
-
+    assert_let_timeout!(Some(_) = timeline_stream.next());
+    assert_eq!(
+        shown_event_ids().await,
+        [first_event_id, third_event_id, fourth_event_id, fifth_event_id]
+    );
     assert_pending!(timeline_stream);
+
+    // Bob isn't ignored anymore: the message is back at its place.
+    server
+        .mock_sync()
+        .ok_and_run(&client, |builder| {
+            builder.add_global_account_data(ev_factory.ignored_user_list([]));
+        })
+        .await;
+
+    assert_let_timeout!(Some(timeline_updates) = timeline_stream.next());
+    assert_let!(VectorDiff::Clear = &timeline_updates[0]);
+    assert_eq!(
+        shown_event_ids().await,
+        [first_event_id, second_event_id, third_event_id, fourth_event_id, fifth_event_id]
+    );
 }
 
 #[async_test]

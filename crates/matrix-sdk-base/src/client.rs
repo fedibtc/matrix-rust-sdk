@@ -443,6 +443,15 @@ impl BaseClient {
         self.state_store.load_sync_token().await?;
         self.state_store.set_session_meta(session_meta);
 
+        // From here on, `Self::ignored_users` is the list of the last sync.
+        if let Some(ignored_users) = self.load_ignored_users().await {
+            // It isn't a change.
+            self.ignore_user_list_changes.update_if(|current| {
+                *current = ignored_users;
+                false
+            });
+        }
+
         #[cfg(feature = "e2e-encryption")]
         self.regenerate_olm(custom_account).await?;
 
@@ -1348,23 +1357,39 @@ impl BaseClient {
         Ok(())
     }
 
+    /// The users ignored by the current user, as of the last sync.
+    ///
+    /// It doesn't read the store: the list is loaded once by
+    /// [`Self::activate`], then updated by the sync.
+    pub fn ignored_users(&self) -> Vec<OwnedUserId> {
+        self.ignore_user_list_changes.get()
+    }
+
     /// Checks whether the provided `user_id` belongs to an ignored user.
     pub async fn is_user_ignored(&self, user_id: &UserId) -> bool {
+        self.load_ignored_users()
+            .await
+            .is_some_and(|ignored_users| ignored_users.iter().any(|ignored| ignored == user_id))
+    }
+
+    /// Load the ignored users from the store. `None` if the store doesn't know
+    /// them.
+    async fn load_ignored_users(&self) -> Option<Vec<OwnedUserId>> {
         match self.state_store.get_account_data_event_static::<IgnoredUserListEventContent>().await
         {
             Ok(Some(raw_ignored_user_list)) => match raw_ignored_user_list.deserialize() {
                 Ok(current_ignored_user_list) => {
-                    current_ignored_user_list.content.ignored_users.contains_key(user_id)
+                    Some(current_ignored_user_list.content.ignored_users.into_keys().collect())
                 }
                 Err(error) => {
                     warn!(?error, "Failed to deserialize the ignored user list event");
-                    false
+                    None
                 }
             },
-            Ok(None) => false,
+            Ok(None) => None,
             Err(error) => {
                 warn!(?error, "Could not get the ignored user list from the state store");
-                false
+                None
             }
         }
     }
@@ -1487,7 +1512,7 @@ pub enum DmRoomDefinition {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::{collections::HashMap, sync::Arc};
 
     use futures_util::FutureExt as _;
     use matrix_sdk_common::cross_process_lock::CrossProcessLockConfig;
@@ -1515,7 +1540,7 @@ mod tests {
     use crate::{
         DmRoomDefinition, RoomDisplayName, RoomState, SessionMeta,
         client::ThreadingSupport,
-        store::{RoomLoadSettings, StateStoreExt, StoreConfig},
+        store::{MemoryStore, RoomLoadSettings, StateStoreExt, StoreConfig},
         test_utils::logged_in_base_client,
     };
     #[cfg(feature = "unstable-msc4426")]
@@ -2181,6 +2206,45 @@ mod tests {
 
         assert_let!(Some(ignored) = subscriber.next().await);
         assert!(ignored.is_empty());
+    }
+
+    /// The list is known before the first sync after a restart.
+    #[async_test]
+    async fn test_ignored_users_are_loaded_by_activate() {
+        let store = Arc::new(MemoryStore::new());
+        let new_client = async || {
+            let client = BaseClient::new(
+                StoreConfig::new(CrossProcessLockConfig::SingleProcess).state_store(store.clone()),
+                ThreadingSupport::Disabled,
+                DmRoomDefinition::default(),
+            );
+            client
+                .activate(
+                    SessionMeta {
+                        user_id: user_id!("@alice:example.org").to_owned(),
+                        device_id: "FOOBAR".into(),
+                    },
+                    RoomLoadSettings::default(),
+                    #[cfg(feature = "e2e-encryption")]
+                    None,
+                )
+                .await
+                .unwrap();
+            client
+        };
+
+        let client = new_client().await;
+        assert!(client.ignored_users().is_empty());
+
+        let response = SyncResponseBuilder::new()
+            .add_global_account_data(EventFactory::new().ignored_user_list([User::Bob.into()]))
+            .build_sync_response();
+        client.receive_sync_response(response).await.unwrap();
+        assert_eq!(client.ignored_users(), [User::Bob]);
+        drop(client);
+
+        let client = new_client().await;
+        assert_eq!(client.ignored_users(), [User::Bob]);
     }
 
     #[async_test]
