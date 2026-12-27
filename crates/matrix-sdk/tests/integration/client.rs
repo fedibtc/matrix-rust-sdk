@@ -2357,3 +2357,33 @@ async fn test_sync_processing_of_custom_stripped_join_rule() {
         .await
         .expect("We should be able to process the sync despite there being a custom join rule");
 }
+
+#[async_test]
+async fn test_knock_gives_up_when_the_server_cannot_reach_the_room() {
+    let server = MatrixMockServer::new().await;
+    // The default config, which retries without a limit.
+    let client = server
+        .client_builder()
+        .on_builder(|builder| builder.request_config(RequestConfig::new()))
+        .build()
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path_regex(r"^/_matrix/client/(r0|v3)/knock/"))
+        .respond_with(ResponseTemplate::new(502).set_body_json(json!({
+            "errcode": "M_UNKNOWN",
+            "error": "No servers specified",
+        })))
+        .expect(3)
+        .mount(server.server())
+        .await;
+
+    let room_id = owned_room_id!("!unknown:other.example.org");
+    let knock = client.knock(room_id.into(), None, vec![]);
+    let error = tokio::time::timeout(Duration::from_secs(30), knock)
+        .await
+        .expect("the knock should give up")
+        .unwrap_err();
+
+    assert!(error.to_string().contains("No servers specified"), "{error}");
+}

@@ -193,6 +193,16 @@ Each entry says why Fedi needs the patch, what it changes, and when it can be dr
 - **Limit:** if `m.direct` changes twice while one sync response is on its way, that response can bring the first version, and the second change is missing on the device until the next one.
 - **Drop when:** upstream does this too. It doesn't yet.
 
+## Joining
+
+### A request to join that can't reach the room ends soon
+
+The commit that adds this entry
+
+- **Why:** when someone asks to join a room that the homeserver doesn't know, and there is no other server it can ask, Synapse can answer with a 502. The SDK retries a 502 for up to 15 minutes, so the app showed a spinner for that long, although the answer can't change.
+- **Change:** `Client::knock` stops after 3 tries, and returns the server's last answer. As with every request that has such a limit, a network failure is now tried again too, within the same 3 tries.
+- **Drop when:** upstream limits how long a knock is retried. It doesn't yet.
+
 ## Sending
 
 ### Don't block new messages while a redaction is sent
