@@ -3978,7 +3978,9 @@ impl Client {
     ) -> Result<Room> {
         let request =
             assign!(knock_room::v3::Request::new(room_id_or_alias), { reason, via: server_names });
-        let response = self.send(request).await?;
+        // A homeserver answers with a 5xx when it knows no server to ask, which another
+        // try won't change. Without a limit, that is retried for 15 minutes.
+        let response = self.send(request).with_request_config(RequestConfig::short_retry()).await?;
         let base_room = self.inner.base_client.room_knocked(&response.room_id).await?;
         Ok(Room::new(self.clone(), base_room))
     }
