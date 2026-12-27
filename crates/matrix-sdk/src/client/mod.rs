@@ -277,6 +277,11 @@ pub(crate) struct ClientLocks {
     #[cfg(feature = "e2e-encryption")]
     pub(crate) keys_upload_lock: Mutex<()>,
 
+    /// Locks held while a room's group session is shared, see
+    /// [`Self::group_session_sharing_lock`].
+    #[cfg(feature = "e2e-encryption")]
+    group_session_sharing_locks: StdMutex<BTreeMap<OwnedRoomId, Arc<Mutex<()>>>>,
+
     /// Lock making sure we're only doing one key claim request at a time.
     #[cfg(feature = "e2e-encryption")]
     pub(crate) key_claim_lock: Mutex<()>,
@@ -315,6 +320,22 @@ pub(crate) struct ClientLocks {
     /// and that's why we need to store the generation outside the `OlmMachine`.
     #[cfg(feature = "e2e-encryption")]
     pub(crate) crypto_store_generation: Arc<Mutex<Option<u64>>>,
+}
+
+#[cfg(feature = "e2e-encryption")]
+impl ClientLocks {
+    /// The lock held while the group session of this room is shared, from
+    /// before its key is read until everyone who gets it is recorded.
+    ///
+    /// Whoever holds it can encrypt an event and know who can open it.
+    pub(crate) fn group_session_sharing_lock(&self, room_id: &RoomId) -> Arc<Mutex<()>> {
+        self.group_session_sharing_locks
+            .lock()
+            .unwrap()
+            .entry(room_id.to_owned())
+            .or_default()
+            .clone()
+    }
 }
 
 pub(crate) struct ClientInner {

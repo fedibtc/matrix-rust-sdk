@@ -191,6 +191,9 @@ pub struct OutboundGroupSessionEncryptionResult {
     pub algorithm: EventEncryptionAlgorithm,
     /// The session ID used to encrypt the message.
     pub session_id: Arc<str>,
+    /// The users who got a key of this session, or are about to, up to this
+    /// message. Some of them may have left the room since.
+    pub shared_with: BTreeSet<OwnedUserId>,
 }
 
 /// Outbound group session.
@@ -555,6 +558,7 @@ impl OutboundGroupSession {
                 .expect("m.room.encrypted event content can always be serialized"),
             algorithm: self.settings.algorithm.to_owned(),
             session_id: self.session_id.clone(),
+            shared_with: self.sharing_view().shared_with_users().map(ToOwned::to_owned).collect(),
         }
     }
 

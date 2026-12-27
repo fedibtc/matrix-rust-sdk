@@ -213,6 +213,17 @@ The commit that adds this entry
 
 ## Sending
 
+### Some events are only sent while nobody else can read them
+
+The commit that adds this entry
+
+- **Why:** the eCash in a chat payment belongs to whoever reads it first, so the app wants the last look at who can read it right before it goes out. Only the SDK can do that at the right moment.
+- **Change:** `SendQueue::restrict_readers` takes a rule that names, for an event, the users who may read it. For such an event the SDK fetches the member list, and sends the event only if the room is encrypted, these users are joined or invited, and nobody else is or got the room key. Otherwise the event fails for good, like any other error that isn't recoverable. This is checked after encrypting: whoever gets the room key later can't open the event with it. For the check, `encrypt_room_event_raw` also returns who got the key. Events without a rule are sent as before.
+- **Lost answers:** an event that fails this check may have reached the homeserver on an earlier try whose answer was lost. The queue then looks for its transaction ID in the room's history, and counts the event as sent if it's there. Otherwise it would block the queue for good, although it was delivered.
+- **Cost:** one more request for each such event.
+- **Limit:** the check runs once, right before the request that sends the event. Someone who is invited later, also while that request is repeated after a failure, can still get the key in a room that shares its history.
+- **Drop when:** upstream has a way to check an event's readers before it's sent. It doesn't yet.
+
 ### Don't block new messages while a redaction is sent
 
 `6619bc02d`

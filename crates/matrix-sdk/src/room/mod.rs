@@ -16,7 +16,7 @@
 
 use std::{
     borrow::Borrow,
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     future::Future,
     ops::Deref,
     sync::Arc,
@@ -47,7 +47,7 @@ use matrix_sdk_base::{
     },
     media::{MediaThumbnailSettings, store::IgnoreMediaRetentionPolicy},
     serde_helpers::extract_relation,
-    store::{StateStoreExt, ThreadSubscriptionStatus},
+    store::{QueueWedgeError, StateStoreExt, ThreadSubscriptionStatus},
 };
 #[cfg(feature = "e2e-encryption")]
 use matrix_sdk_base::{crypto::RoomEventDecryptionResult, deserialized_responses::EncryptionInfo};
@@ -2546,6 +2546,38 @@ impl Room {
             .await
     }
 
+    /// Fail for good unless the current user and `allowed` are the ones who are
+    /// joined or invited, as far as the store knows, and nobody else can open
+    /// the event.
+    ///
+    /// `key_holders` are the users who got the key that opens the event, or
+    /// `None` if it isn't encrypted. It can hold someone who isn't a member any
+    /// more.
+    pub(super) async fn ensure_only_readers(
+        &self,
+        mut allowed: BTreeSet<OwnedUserId>,
+        key_holders: Option<BTreeSet<OwnedUserId>>,
+    ) -> Result<()> {
+        allowed.insert(self.own_user_id().to_owned());
+
+        let members: BTreeSet<_> = self
+            .client
+            .state_store()
+            .get_user_ids(self.room_id(), RoomMemberships::ACTIVE)
+            .await?
+            .into_iter()
+            .collect();
+
+        if members == allowed && key_holders.is_some_and(|users| users.is_subset(&allowed)) {
+            return Ok(());
+        }
+
+        Err(Error::SendQueueWedgeError(Box::new(QueueWedgeError::GenericApiError {
+            msg: "the members of the room aren't exactly the users who may read this event"
+                .to_owned(),
+        })))
+    }
+
     /// Share a group session for a room.
     ///
     /// # Panics
@@ -2555,6 +2587,9 @@ impl Room {
     #[instrument(skip_all)]
     async fn share_room_key(&self) -> Result<()> {
         self.ensure_room_joined()?;
+
+        let sharing_lock = self.client.locks().group_session_sharing_lock(self.room_id());
+        let _guard = sharing_lock.lock().await;
 
         let requests = self.client.base_client().share_room_key(self.room_id()).await?;
 

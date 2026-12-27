@@ -250,6 +250,17 @@ impl<'a> IntoFuture for SendRawMessageLikeEvent<'a> {
         let fut = async move {
             room.ensure_room_joined()?;
 
+            // The only users who may read this event, if it's a restricted one.
+            let allowed_readers =
+                room.client.inner.send_queue_data.allowed_readers(event_type, &content);
+            if allowed_readers.is_some() {
+                // The stored list can be outdated, such as before the first
+                // sync after a restart. It's refreshed before the room key is
+                // shared, so that a key is also replaced if someone who has it
+                // left.
+                room.request_members().await?;
+            }
+
             let txn_id = transaction_id.unwrap_or_else(TransactionId::new);
             Span::current().record("transaction_id", tracing::field::debug(&txn_id));
 
@@ -260,6 +271,12 @@ impl<'a> IntoFuture for SendRawMessageLikeEvent<'a> {
             let mut encryption_info: Option<EncryptionInfo> = None;
             #[cfg(not(feature = "e2e-encryption"))]
             let encryption_info: Option<EncryptionInfo> = None;
+
+            // Who can open the event, once it's encrypted.
+            #[cfg(feature = "e2e-encryption")]
+            let mut key_holders = None;
+            #[cfg(not(feature = "e2e-encryption"))]
+            let key_holders = None;
 
             #[cfg(feature = "e2e-encryption")]
             if room.latest_encryption_state().await?.is_encrypted() {
@@ -279,15 +296,32 @@ impl<'a> IntoFuture for SendRawMessageLikeEvent<'a> {
                     let olm = room.client.olm_machine().await;
                     let olm = olm.as_ref().expect("Olm machine wasn't started");
 
+                    // While the key is being shared, not everyone who gets it
+                    // is known yet.
+                    let sharing_lock =
+                        room.client.locks().group_session_sharing_lock(room.room_id());
+                    let _guard = if allowed_readers.is_some() {
+                        Some(sharing_lock.lock().await)
+                    } else {
+                        None
+                    };
+
                     let result =
                         olm.encrypt_room_event_raw(room.room_id(), event_type, &content).await?;
                     content = result.content.cast();
                     encryption_info = Some(result.encryption_info);
+                    key_holders = Some(result.shared_with);
                     event_type = "m.room.encrypted";
                 }
             } else {
                 Span::current().record("is_room_encrypted", false);
                 trace!("Sending plaintext event because the room is NOT encrypted.");
+            }
+
+            // Only after encrypting: whoever gets the room key from now on can't
+            // open this event with it.
+            if let Some(allowed_readers) = allowed_readers {
+                room.ensure_only_readers(allowed_readers, key_holders).await?;
             }
 
             let request = send_message_event::v3::Request::new_raw(

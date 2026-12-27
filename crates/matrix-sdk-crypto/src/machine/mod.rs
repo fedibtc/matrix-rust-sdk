@@ -15,7 +15,7 @@
 #[cfg(feature = "experimental-encrypted-state-events")]
 use std::borrow::Borrow;
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::Arc,
     time::Duration,
 };
@@ -127,6 +127,9 @@ pub struct RawEncryptionResult {
     pub content: Raw<RoomEncryptedEventContent>,
     /// Information about the encryption that was performed.
     pub encryption_info: EncryptionInfo,
+    /// The users who got the room key that opens this event, or are about to.
+    /// Some of them may have left the room since.
+    pub shared_with: BTreeSet<OwnedUserId>,
 }
 
 /// A builder object to help creating an [`OlmMachine`] instance.
@@ -1278,6 +1281,7 @@ impl OlmMachine {
                 content: result.content,
                 encryption_info: self
                     .own_encryption_info(result.algorithm, result.session_id.to_string()),
+                shared_with: result.shared_with,
             }
         })
     }

@@ -135,7 +135,7 @@
 //! remembered and fixed up into the media event, just before sending it.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     future::IntoFuture,
     str::FromStr as _,
     sync::{
@@ -171,9 +171,10 @@ use mime::Mime;
 #[cfg(feature = "unstable-msc4354")]
 use ruma::events::sticky::StickyDurationMs;
 use ruma::{
-    MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedRoomId, OwnedTransactionId, RoomId,
+    MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedRoomId, OwnedTransactionId, OwnedUserId, RoomId,
     TransactionId,
     api::error::ErrorKind,
+    assign,
     events::{
         AnyMessageLikeEventContent, AnySyncTimelineEvent, Mentions, MessageLikeEventContent as _,
         TimelineEventType,
@@ -185,7 +186,9 @@ use ruma::{
         },
     },
     serde::Raw,
+    uint,
 };
+use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::{Mutex, Notify, OwnedMutexGuard, broadcast, oneshot};
 use tracing::{debug, error, info, instrument, trace, warn};
@@ -197,7 +200,7 @@ use crate::{
     client::WeakClient,
     config::RequestConfig,
     error::RetryKind,
-    room::{WeakRoom, edit::EditedContent},
+    room::{MessagesOptions, WeakRoom, edit::EditedContent},
 };
 
 mod progress;
@@ -295,6 +298,35 @@ impl SendQueue {
             let Some(room) = self.client.get_room(&room_id) else { continue };
             self.for_room(room).unwedge_requests_with_expired_token().await;
         }
+    }
+
+    /// Only send some events while nobody else can read them.
+    ///
+    /// For each message-like event that is about to be sent, `rule` gets its
+    /// type and its content before encryption. If it returns some users, the
+    /// event is only sent if the room is encrypted, the current user and all of
+    /// these are joined or invited, and nobody else is or has the key to the
+    /// event. The member list is fetched from the homeserver for that.
+    /// Otherwise the event isn't sent, and fails with an error that isn't
+    /// recoverable.
+    ///
+    /// This is checked once, before the request that sends the event, and not
+    /// again when the same request is repeated after a failure.
+    ///
+    /// An event in a queue that already reached the homeserver, on an earlier
+    /// try whose answer was lost, counts as sent whoever can read it now.
+    ///
+    /// This applies to events sent with [`Room::send_raw()`] and
+    /// [`Room::send()`] too, not only to those in a queue. The rule can only be
+    /// set once: later calls do nothing. Set it before anything is sent.
+    pub fn restrict_readers(
+        &self,
+        rule: impl Fn(&str, &Raw<AnyMessageLikeEventContent>) -> Option<BTreeSet<OwnedUserId>>
+        + Send
+        + Sync
+        + 'static,
+    ) {
+        let _ = self.data().readers_rule.set(Box::new(rule));
     }
 
     /// Tiny helper to get the send queue's global context from the [`Client`].
@@ -480,7 +512,17 @@ pub(super) struct SendQueueData {
 
     /// Task watching for the session getting a working access token again.
     session_change_task: OnceLock<BackgroundTaskHandle>,
+
+    /// Which events only some users may read, see
+    /// [`SendQueue::restrict_readers`].
+    readers_rule: OnceLock<ReadersRule>,
 }
+
+/// The users besides the current one who may read an event of this type and
+/// content, or `None` if it isn't restricted.
+type ReadersRule = Box<
+    dyn Fn(&str, &Raw<AnyMessageLikeEventContent>) -> Option<BTreeSet<OwnedUserId>> + Send + Sync,
+>;
 
 impl SendQueueData {
     /// Create the data for a send queue, in the given enabled state.
@@ -496,7 +538,18 @@ impl SendQueueData {
             is_dropping: Arc::new(false.into()),
             report_media_upload_progress: Arc::new(false.into()),
             session_change_task: OnceLock::new(),
+            readers_rule: OnceLock::new(),
         }
+    }
+
+    /// The only users besides the current one who may read this event, or `None`
+    /// if it isn't restricted.
+    pub(crate) fn allowed_readers(
+        &self,
+        event_type: &str,
+        content: &Raw<AnyMessageLikeEventContent>,
+    ) -> Option<BTreeSet<OwnedUserId>> {
+        self.readers_rule.get().and_then(|rule| rule(event_type, content))
     }
 }
 
@@ -1167,6 +1220,54 @@ impl RoomSendQueue {
         }
     }
 
+    /// Look in the room's history on the homeserver for the event that was sent
+    /// with this transaction ID, back to when it was queued.
+    async fn find_sent_event(
+        room: &Room,
+        transaction_id: &TransactionId,
+        created_at: MilliSecondsSinceUnixEpoch,
+    ) -> Result<Option<(OwnedEventId, Option<EncryptionInfo>)>, crate::Error> {
+        #[derive(Deserialize)]
+        struct Unsigned {
+            transaction_id: Option<OwnedTransactionId>,
+        }
+
+        // This clock and the homeserver's can differ, so go back a day more.
+        let oldest = created_at.get().saturating_sub(uint!(86_400_000));
+        let mut from = None;
+
+        // A clock that is far behind must not make this read the whole history.
+        for _ in 0..10 {
+            let options = assign!(MessagesOptions::backward().from(from.as_deref()), {
+                limit: uint!(100),
+            });
+            let messages = room.messages(options).await?;
+
+            for event in &messages.chunk {
+                // The homeserver tells it only to the device that sent the event.
+                let unsigned = event.raw().get_field::<Unsigned>("unsigned").ok().flatten();
+                if unsigned.and_then(|u| u.transaction_id).as_deref() == Some(transaction_id)
+                    && let Some(event_id) = event.event_id()
+                {
+                    let encryption_info = event.encryption_info().map(|info| (**info).clone());
+                    return Ok(Some((event_id.to_owned(), encryption_info)));
+                }
+            }
+
+            let is_too_old = messages
+                .chunk
+                .last()
+                .and_then(|event| event.timestamp())
+                .is_some_and(|timestamp| timestamp.get() < oldest);
+            if is_too_old || messages.end.is_none() {
+                break;
+            }
+            from = messages.end;
+        }
+
+        Ok(None)
+    }
+
     /// Handles a single request and returns the [`SentRequestKey`] on success
     /// (unless the request was cancelled, in which case it'll return `None`).
     async fn handle_request(
@@ -1196,7 +1297,28 @@ impl RoomSendQueue {
                     None => future,
                 };
 
-                let result = future.await?;
+                let result = match future.await {
+                    // The event has other readers than it may have by now. An
+                    // earlier try can have reached the homeserver without its
+                    // answer reaching us, though: then it's sent.
+                    Err(error @ crate::Error::SendQueueWedgeError(_)) => {
+                        let Some((event_id, encryption_info)) = Self::find_sent_event(
+                            room,
+                            &request.transaction_id,
+                            request.created_at,
+                        )
+                        .await?
+                        else {
+                            return Err(error);
+                        };
+
+                        return Ok((
+                            Some(SentRequestKey::Event { event_id, event, event_type }),
+                            encryption_info,
+                        ));
+                    }
+                    result => result?,
+                };
 
                 trace!(txn_id = %request.transaction_id, event_id = %result.response.event_id, "event successfully sent");
 
