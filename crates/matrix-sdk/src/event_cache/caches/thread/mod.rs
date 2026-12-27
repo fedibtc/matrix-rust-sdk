@@ -374,9 +374,14 @@ impl ThreadEventCache {
         let mut state = self.inner.state.write().await?;
         let timeline_event_diffs = state.replace_in_memory_utds(resolved_events)?;
 
-        // Drain the updates to the store, events have already been updated
-        // before calling this method.
-        let _ = state.thread_linked_chunk_mut().store_updates().take();
+        if timeline_event_diffs.is_some() {
+            // Drain the updates to the store, events have already been updated
+            // before calling this method.
+            //
+            // Without a replaced event, there may be an update left that
+            // creates the first chunk: the store still needs it.
+            let _ = state.thread_linked_chunk_mut().store_updates().take();
+        }
 
         state
             .post_process_upserted_events(

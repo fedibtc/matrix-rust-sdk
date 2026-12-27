@@ -271,6 +271,14 @@ The commit that adds this entry
 - **Change:** once a pagination has reached the start of the room, as the server knows it, a latest event that isn't among the room's events is erased. Before, a pagination that found nothing didn't recompute the latest event, and an event that can't be the latest one was enough to keep the old value. Only a pagination tells: without one, the server may still have the message, even if the stored events have no gap. A room that sync hasn't mentioned since the start isn't listened to: the app has to call `LatestEvents::listen_to_room` when it opens one.
 - **Drop when:** upstream erases such a latest event.
 
+### First pinned message after a late room key
+
+`d01b6baab`
+
+- **Why:** a new list of pinned events, or of a thread, dropped the store update that creates its first chunk whenever a late room key made any event of the room readable. The first message pinned after that couldn't be saved, and didn't show until the app restarted.
+- **Change:** the pinned events keep their pending store updates, and a thread drops them only after replacing an event.
+- **Drop when:** upstream fixes it. It hasn't yet, as of `760b18645` (26 December 2026).
+
 ### Outdated pagination overwrites the status
 
 `cd73ecace`
