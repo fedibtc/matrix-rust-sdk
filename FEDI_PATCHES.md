@@ -333,6 +333,16 @@ The commit that adds this entry
 - **Change:** uses a Ruma revision with the upstream fixes, and adapts the tests.
 - **Drop when:** the base includes upstream `3f0c0888a`, `8949d196c` and `5a3b7b258`. Keep the test for a focus with only a `url` if upstream has none.
 
+## WASI
+
+### Run as a WASI component
+
+`908a9c74a`
+
+- **Why:** so that the SDK builds for WASI. To Cargo, WASI is `wasm`, but it has sockets, files and clocks, and no JavaScript. It has one thread.
+- **Change:** WASI takes the native code paths instead of the browser's. SQLite runs inline on one connection per database, without file locks, so only one instance may open the data folder. The embedder can take over the encryption of the stores, and the PBKDF2 of the stores, of key exports and of secret storage, through the new crate `chat-kdf`. OAuth requests don't use `oauth2-reqwest`. When keys arrive, consecutive messages with the same session and sender share one lookup of the session's owner. Everything is limited to `target_os = "wasi"`, except that retries of a request name tokio's timer.
+- **Drop when:** upstream supports WASI, or Fedi doesn't build for it.
+
 ## CI
 
 ### Check script for changes to this fork
