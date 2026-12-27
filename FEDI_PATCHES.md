@@ -309,6 +309,14 @@ The commit that adds this entry
 - **In a rebase:** keep `insert_sent_event_from_send_queue` from adding events to the room's linked chunk, which is what upstream does since `40738ae11`. Upstream's `test_local_echo_to_send_event_has_encryption_info` and `test_toggling_reaction` expect that a sent event stops being local without a sync; ours don't.
 - **Drop when:** upstream no longer adds sent events to the room's events before a sync brings them.
 
+### Abort a send without a redaction
+
+The commit that adds this entry
+
+- **Why:** `SendHandle::abort` redacts an event that is being sent once it's out. For a canceled chat payment the app wants to tell the recipient instead, and needs to know how the send ended.
+- **Change:** adds `SendHandle::abort_unless_being_sent`, which says whether the event was removed, is being sent, or isn't in the queue any more.
+- **Drop when:** upstream can abort only what isn't being sent. It doesn't yet.
+
 ### Fedi's group tips don't count as unread
 
 `c1091987f`

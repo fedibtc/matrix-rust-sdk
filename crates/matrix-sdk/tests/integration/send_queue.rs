@@ -13,8 +13,9 @@ use matrix_sdk::{
     media::{MediaFormat, MediaRequestParameters, MediaThumbnailSettings},
     room::reply::Reply,
     send_queue::{
-        AbstractProgress, LocalEcho, LocalEchoContent, RoomSendQueue, RoomSendQueueError,
-        RoomSendQueueStorageError, RoomSendQueueUpdate, SendHandle, SendQueueUpdate,
+        AbortOutcome, AbstractProgress, LocalEcho, LocalEchoContent, RoomSendQueue,
+        RoomSendQueueError, RoomSendQueueStorageError, RoomSendQueueUpdate, SendHandle,
+        SendQueueUpdate,
     },
     store::RoomLoadSettings,
     test_utils::{
@@ -1757,6 +1758,64 @@ async fn test_abort_while_being_sent_and_fails() {
     // `it's never too late`.
     let (local_echoes, _) = q.subscribe().await.unwrap();
     assert!(local_echoes.is_empty());
+}
+
+#[async_test]
+async fn test_abort_unless_being_sent() {
+    let mock = MatrixMockServer::new().await;
+
+    let room_id = room_id!("!a:b.c");
+    let client = mock.client_builder().build().await;
+    let room = mock.sync_joined_room(&client, room_id).await;
+
+    let q = room.send_queue();
+    let mut global_watch = client.send_queue().subscribe();
+    let (_, mut watch) = q.subscribe().await.unwrap();
+
+    mock.mock_room_state_encryption().plain().mount().await;
+
+    // An event that waits is removed.
+    q.set_enabled(false);
+    let handle = q.send(RoomMessageEventContent::text_plain("never").into()).await.unwrap();
+    let (txn, _) = assert_update!((global_watch, watch) => local echo { body = "never" });
+    let reaction = handle.react("👍".to_owned()).await.unwrap().unwrap();
+    assert_update!((global_watch, watch) => local reaction { key = "👍", parent = txn });
+    assert_eq!(reaction.abort_unless_being_sent().await.unwrap(), AbortOutcome::Aborted);
+    assert_update!((global_watch, watch) => cancelled { txn = reaction.transaction_id() });
+    assert_eq!(handle.abort_unless_being_sent().await.unwrap(), AbortOutcome::Aborted);
+    assert_update!((global_watch, watch) => cancelled { txn = txn });
+    assert_eq!(handle.abort_unless_being_sent().await.unwrap(), AbortOutcome::NotQueued);
+
+    // The first request fails after a moment, the next ones succeed.
+    let delay = Duration::from_secs(1);
+    mock.mock_room_send().with_delay(delay).error_too_large().mock_once().mount().await;
+    mock.mock_room_send().with_delay(delay).ok(event_id!("$1")).expect(2).mount().await;
+    q.set_enabled(true);
+
+    let handle = q.send(RoomMessageEventContent::text_plain("fails").into()).await.unwrap();
+    let (txn, _) = assert_update!((global_watch, watch) => local echo { body = "fails" });
+    sleep(delay / 4).await;
+    assert_eq!(handle.abort_unless_being_sent().await.unwrap(), AbortOutcome::BeingSent);
+    assert_update!((global_watch, watch) => error { recoverable = false, txn = txn });
+    assert_eq!(handle.abort_unless_being_sent().await.unwrap(), AbortOutcome::Aborted);
+    assert_update!((global_watch, watch) => cancelled { txn = txn });
+
+    let handle = q.send(RoomMessageEventContent::text_plain("sent").into()).await.unwrap();
+    let (txn, _) = assert_update!((global_watch, watch) => local echo { body = "sent" });
+    sleep(delay / 4).await;
+    assert_eq!(handle.abort_unless_being_sent().await.unwrap(), AbortOutcome::BeingSent);
+    assert_update!((global_watch, watch) => sent { txn = txn, });
+    assert_eq!(handle.abort_unless_being_sent().await.unwrap(), AbortOutcome::NotQueued);
+
+    // A redaction would have been sent before the next event.
+    q.send(RoomMessageEventContent::text_plain("next").into()).await.unwrap();
+    let (txn, _) = assert_update!((global_watch, watch) => local echo { body = "next" });
+    sleep(delay).await;
+    assert_update!((global_watch, watch) => sent { txn = txn, });
+    let requests = mock.server().received_requests().await.unwrap();
+    assert!(!requests.iter().any(|request| request.url.path().contains("/redact/")));
+
+    assert!(watch.is_empty());
 }
 
 #[async_test]
