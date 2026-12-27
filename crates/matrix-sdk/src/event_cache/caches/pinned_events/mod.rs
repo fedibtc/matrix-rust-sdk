@@ -352,11 +352,12 @@ impl<'a> StateLockWriteGuard<'a, PinnedEventsCacheState> {
             {
                 current_chunk_identifier = previous_chunk.identifier;
                 self.state.chunk.insert_new_chunk_as_first(previous_chunk)?;
+
+                // The chunk comes from the store: don't save it again, also if
+                // loading the next one fails.
+                let _ = self.state.chunk.store_updates().take();
             }
         }
-
-        // Empty store updates, since we just reloaded from storage.
-        self.state.chunk.store_updates().take();
 
         // Let observers know about it.
         self.notify_subscribers(EventsOrigin::Cache);
@@ -559,10 +560,6 @@ impl PinnedEventsCache {
         resolved_events: &[MaybeResolvedEvent],
     ) -> Result<()> {
         let mut state = self.inner.state.write().await?;
-
-        // Drain the updates to the store, events have already been updated
-        // before calling this method.
-        let _ = state.state.chunk.store_updates().take();
 
         if state.state.chunk.replace_utds(resolved_events) {
             state.propagate_changes().await?;

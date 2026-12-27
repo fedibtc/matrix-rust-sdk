@@ -1279,6 +1279,8 @@ pub(super) async fn try_decrypt_in_place(event: &mut TimelineEvent, room: Option
 #[cfg(not(target_family = "wasm"))]
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "sqlite")]
+    use std::path::Path;
     use std::{assert_matches, collections::BTreeSet, time::Duration};
 
     use eyeball_im::VectorDiff;
@@ -1314,7 +1316,7 @@ mod tests {
     use wiremock::{Request, Respond, ResponseTemplate};
 
     use crate::{
-        Client, assert_let_timeout,
+        Client, ClientBuilder, assert_let_timeout,
         encryption::EncryptionSettings,
         event_cache::{
             DecryptionRetryRequest, RoomEventCacheGenericUpdate, RoomEventCacheUpdate,
@@ -1322,12 +1324,48 @@ mod tests {
         },
         test_utils::mocks::MatrixMockServer,
     };
+    #[cfg(feature = "sqlite")]
+    use crate::{SqliteEventCacheStore, ThreadingSupport, event_cache::ThreadEventCacheUpdate};
 
     async fn set_up_clients(
         room_id: &RoomId,
         alice_enables_cross_signing: bool,
         use_delayed_store: bool,
     ) -> (Client, Client, MatrixMockServer, Option<ControlledMemoryStore>) {
+        let (store_config, store) = if use_delayed_store {
+            let store = ControlledMemoryStore::new();
+            store.block_writes();
+
+            (
+                StoreConfig::new(CrossProcessLockConfig::multi_process(
+                    "delayed_store_event_cache_test",
+                ))
+                .event_cache_store(store.clone()),
+                Some(store),
+            )
+        } else {
+            (
+                StoreConfig::new(CrossProcessLockConfig::multi_process(
+                    "normal_store_event_cache_test",
+                )),
+                None,
+            )
+        };
+
+        let (alice, bob, matrix_mock_server) =
+            set_up_clients_with(room_id, alice_enables_cross_signing, |bob_builder| {
+                bob_builder.store_config(store_config)
+            })
+            .await;
+
+        (alice, bob, matrix_mock_server, store)
+    }
+
+    async fn set_up_clients_with(
+        room_id: &RoomId,
+        alice_enables_cross_signing: bool,
+        configure_bob: impl FnOnce(ClientBuilder) -> ClientBuilder,
+    ) -> (Client, Client, MatrixMockServer) {
         let alice_span = tracing::info_span!("alice");
         let bob_span = tracing::info_span!("bob");
 
@@ -1360,33 +1398,14 @@ mod tests {
         let encryption_settings =
             EncryptionSettings { auto_enable_cross_signing: true, ..Default::default() };
 
-        let (store_config, store) = if use_delayed_store {
-            let store = ControlledMemoryStore::new();
-            store.block_writes();
-
-            (
-                StoreConfig::new(CrossProcessLockConfig::multi_process(
-                    "delayed_store_event_cache_test",
-                ))
-                .event_cache_store(store.clone()),
-                Some(store),
-            )
-        } else {
-            (
-                StoreConfig::new(CrossProcessLockConfig::multi_process(
-                    "normal_store_event_cache_test",
-                )),
-                None,
-            )
-        };
-
         let bob = matrix_mock_server
             .client_builder_for_crypto_end_to_end(bob_user_id, bob_device_id)
             .on_builder(|builder| {
-                builder
-                    .with_enable_share_history_on_invite(true)
-                    .with_encryption_settings(encryption_settings)
-                    .store_config(store_config)
+                configure_bob(
+                    builder
+                        .with_enable_share_history_on_invite(true)
+                        .with_encryption_settings(encryption_settings),
+                )
             })
             .build()
             .instrument(bob_span.clone())
@@ -1430,7 +1449,146 @@ mod tests {
             .mount()
             .await;
 
-        (alice, bob, matrix_mock_server, store)
+        (alice, bob, matrix_mock_server)
+    }
+
+    /// Set up Alice and Bob, with Bob's event cache in SQLite, which refuses
+    /// an event whose chunk isn't stored.
+    #[cfg(feature = "sqlite")]
+    async fn set_up_clients_with_sqlite(
+        room_id: &RoomId,
+        path: &Path,
+        bob_threading_support: ThreadingSupport,
+    ) -> (Client, Client, MatrixMockServer) {
+        let event_cache_store = SqliteEventCacheStore::open(path, None).await.unwrap();
+
+        set_up_clients_with(room_id, true, |bob_builder| {
+            bob_builder.with_threading_support(bob_threading_support).store_config(
+                StoreConfig::new(CrossProcessLockConfig::multi_process("sqlite_event_cache_test"))
+                    .event_cache_store(event_cache_store),
+            )
+        })
+        .await
+    }
+
+    /// Alice sends a message, which Bob can only decrypt once the room key
+    /// arrives, in a later sync.
+    #[cfg(feature = "sqlite")]
+    async fn receive_late_room_key(
+        matrix_mock_server: &MatrixMockServer,
+        alice: &Client,
+        bob: &Client,
+        room_id: &RoomId,
+    ) {
+        let event_id = event_id!("$late_key");
+        let (event, room_key) = send_encrypted(
+            matrix_mock_server,
+            alice,
+            room_id,
+            event_id,
+            RoomMessageEventContent::text_plain("The key comes later"),
+        )
+        .await;
+
+        let room = JoinedRoomBuilder::new(room_id).add_timeline_event(event);
+        sync_room(matrix_mock_server, bob, room).await;
+        assert_matches!(
+            get_cached_timeline_event_kind(bob, room_id, event_id).await,
+            Some(TimelineEventKind::UnableToDecrypt { .. })
+        );
+
+        sync_room_keys(matrix_mock_server, bob, &[room_key]).await;
+        assert_matches!(
+            get_cached_timeline_event_kind(bob, room_id, event_id).await,
+            Some(TimelineEventKind::Decrypted { .. })
+        );
+    }
+
+    /// A room key that arrives while nothing is pinned must not prevent later
+    /// pinned events from showing.
+    #[cfg(feature = "sqlite")]
+    #[async_test]
+    async fn test_first_pinned_event_after_late_room_key() {
+        let room_id = room_id!("!test:localhost");
+        let pinned_id = event_id!("$pinned");
+        let directory = tempfile::tempdir().unwrap();
+
+        let (alice, bob, server) =
+            set_up_clients_with_sqlite(room_id, directory.path(), ThreadingSupport::Disabled).await;
+
+        let event_cache = bob.event_cache().unwrap();
+        let (pinned_events_cache, _drop_handles) =
+            event_cache.pinned_events(room_id).await.unwrap();
+        let (events, mut subscriber) = pinned_events_cache.subscribe().await.unwrap();
+        assert!(events.is_empty());
+
+        receive_late_room_key(&server, &alice, &bob, room_id).await;
+
+        // Now Alice sends and pins a message.
+        alice.get_room(room_id).unwrap().discard_room_key().await.unwrap();
+        let (event, room_key) = send_encrypted(
+            &server,
+            &alice,
+            room_id,
+            pinned_id,
+            RoomMessageEventContent::text_plain("Pinned"),
+        )
+        .await;
+        sync_room_keys(&server, &bob, &[room_key]).await;
+
+        let f = EventFactory::new().room(room_id).sender(alice.user_id().unwrap());
+        let room = JoinedRoomBuilder::new(room_id)
+            .add_timeline_event(event)
+            .add_state_event(f.room_pinned_events(vec![pinned_id.to_owned()]));
+        sync_room(&server, &bob, room).await;
+
+        assert_let_timeout!(
+            Duration::from_secs(1),
+            Ok(TimelineVectorDiffs { diffs, .. }) = subscriber.recv()
+        );
+        assert_let!([VectorDiff::Append { values }] = diffs.as_slice());
+        assert_eq!(values.len(), 1);
+        assert_eq!(values[0].event_id(), Some(pinned_id));
+        assert_matches!(&values[0].kind, TimelineEventKind::Decrypted { .. });
+    }
+
+    /// A room key that arrives before a thread has events must not prevent
+    /// later events of the thread from showing.
+    #[cfg(feature = "sqlite")]
+    #[async_test]
+    async fn test_first_thread_event_after_late_room_key() {
+        let room_id = room_id!("!test:localhost");
+        let root_id = event_id!("$root");
+        let reply_id = event_id!("$reply");
+        let directory = tempfile::tempdir().unwrap();
+
+        let (alice, bob, server) = set_up_clients_with_sqlite(
+            room_id,
+            directory.path(),
+            ThreadingSupport::Enabled { with_subscriptions: false },
+        )
+        .await;
+
+        let event_cache = bob.event_cache().unwrap();
+        let (thread_cache, _drop_handles) = event_cache.thread(room_id, root_id).await.unwrap();
+        let (events, mut subscriber) = thread_cache.subscribe().await.unwrap();
+        assert!(events.is_empty());
+
+        receive_late_room_key(&server, &alice, &bob, room_id).await;
+
+        // Now Alice replies in the thread.
+        let f = EventFactory::new().room(room_id).sender(alice.user_id().unwrap());
+        let reply = f.text_msg("Reply").in_thread(root_id, root_id).event_id(reply_id);
+        sync_room(&server, &bob, JoinedRoomBuilder::new(room_id).add_timeline_event(reply)).await;
+
+        assert_let_timeout!(
+            Duration::from_secs(1),
+            Ok(ThreadEventCacheUpdate::UpdateTimelineEvents(TimelineVectorDiffs { diffs, .. })) =
+                subscriber.recv()
+        );
+        assert_let!([VectorDiff::Append { values }] = diffs.as_slice());
+        assert_eq!(values.len(), 1);
+        assert_eq!(values[0].event_id(), Some(reply_id));
     }
 
     #[async_test]
