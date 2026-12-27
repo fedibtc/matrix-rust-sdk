@@ -701,7 +701,7 @@ fn local_room_message(body: &str) -> LocalLatestEventValue {
     }
 }
 
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(all(test, not(all(target_family = "wasm", not(target_os = "wasi")))))]
 mod tests {
     use std::{collections::HashMap, ops::Not, time::Duration};
 

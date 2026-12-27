@@ -19,13 +19,13 @@
 //! streams can be `Send`, but on Wasm they cannot. This module abstracts
 //! over that difference.
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 mod sys {
     // On native platforms, just re-export everything from futures_util
     pub use futures_util::{StreamExt, stream::BoxStream};
 }
 
-#[cfg(target_family = "wasm")]
+#[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
 mod sys {
     use futures_core::Stream;
     // On Wasm, BoxStream is LocalBoxStream

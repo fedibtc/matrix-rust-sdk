@@ -68,6 +68,7 @@ use std::{convert::Infallible, ops::Deref, path::PathBuf, sync::Arc, time::Durat
 
 pub use deadpool::managed::reexports::*;
 use deadpool::managed::{self, Metrics, PoolConfig, RecycleError};
+#[cfg(not(target_os = "wasi"))]
 use deadpool_sync::SyncWrapper;
 use tokio::{runtime::Handle, sync::Mutex};
 use tracing::{info, warn};
@@ -92,20 +93,46 @@ pub type Connection = Object;
 pub struct Manager {
     pub(crate) database_path: PathBuf,
     runtime_config: crate::RuntimeConfig,
+    #[cfg(target_os = "wasi")]
+    handle: std::sync::Mutex<Option<crate::wasi::Handle>>,
 }
 
 impl Manager {
     /// Creates a new [`Manager`] for a database.
     #[must_use]
     pub(crate) fn new(database_path: PathBuf, runtime_config: crate::RuntimeConfig) -> Self {
-        Self { database_path, runtime_config }
+        Self {
+            database_path,
+            runtime_config,
+            #[cfg(target_os = "wasi")]
+            handle: std::sync::Mutex::new(None),
+        }
     }
 }
 
 impl managed::Manager for Manager {
+    #[cfg(not(target_os = "wasi"))]
     type Type = SyncWrapper<rusqlite::Connection>;
+    #[cfg(target_os = "wasi")]
+    type Type = crate::wasi::Handle;
     type Error = rusqlite::Error;
 
+    #[cfg(target_os = "wasi")]
+    async fn create(&self) -> Result<Self::Type, Self::Error> {
+        crate::wasi::pause().await;
+        let mut handle = self.handle.lock().expect("single WASI thread");
+        if let Some(conn) = handle.as_ref() {
+            return Ok(conn.clone());
+        }
+        let conn = crate::wasi::Handle::open(
+            &self.database_path,
+            &self.runtime_config.connection_pragmas(),
+        )?;
+        *handle = Some(conn.clone());
+        Ok(conn)
+    }
+
+    #[cfg(not(target_os = "wasi"))]
     async fn create(&self) -> Result<Self::Type, Self::Error> {
         let path = self.database_path.clone();
         let pragmas = self.runtime_config.connection_pragmas();
@@ -155,15 +182,21 @@ pub async fn close_connection(write_connection: Arc<Mutex<Connection>>) {
     // Flush WAL and release locks while we still own the connection.
     let _ = guard
         .interact(|raw| {
-            raw.execute_batch("PRAGMA locking_mode = NORMAL; PRAGMA wal_checkpoint(TRUNCATE);")
-                .ok();
+            #[cfg(not(target_os = "wasi"))]
+            let sql = "PRAGMA locking_mode = NORMAL; PRAGMA wal_checkpoint(TRUNCATE);";
+            #[cfg(target_os = "wasi")]
+            let sql = "PRAGMA wal_checkpoint(TRUNCATE);";
+            raw.execute_batch(sql).ok();
         })
         .await;
 
     drop(guard);
 
     // Drop the store-owned Arc on a blocking thread.
+    #[cfg(not(target_os = "wasi"))]
     let _ = tokio::task::spawn_blocking(move || drop(write_connection)).await;
+    #[cfg(target_os = "wasi")]
+    drop(write_connection);
 }
 
 /// Live database connections held by each SQLite store.

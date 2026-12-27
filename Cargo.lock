@@ -807,6 +807,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "chat-kdf"
+version = "0.1.0"
+dependencies = [
+ "zeroize",
+]
+
+[[package]]
 name = "chrono"
 version = "0.4.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3746,6 +3753,7 @@ dependencies = [
  "async-trait",
  "bs58",
  "byteorder",
+ "chat-kdf",
  "cms",
  "ctr",
  "eyeball",
@@ -4036,6 +4044,7 @@ dependencies = [
  "base64 0.23.1",
  "blake3",
  "chacha20poly1305",
+ "chat-kdf",
  "getrandom 0.4.3",
  "hkdf",
  "hmac",

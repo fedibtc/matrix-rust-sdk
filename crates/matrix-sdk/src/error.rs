@@ -201,7 +201,7 @@ pub(crate) enum RetryKind {
     /// either soon, or after a given amount of time expressed in `retry_after`.
     Transient {
         // This is used only for attempts to retry, so on non-wasm32 code (in the `native` module).
-        #[cfg_attr(target_family = "wasm", allow(dead_code))]
+        #[cfg_attr(all(target_family = "wasm", not(target_os = "wasi")), allow(dead_code))]
         retry_after: Option<Duration>,
     },
 

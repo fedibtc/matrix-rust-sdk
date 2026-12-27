@@ -126,7 +126,7 @@ impl RawX509Signer for RustRawX509Signer {
     /// Create a signature for the given message using our private key
     ///
     /// Returns (key ID, signature)
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
     fn sign(
         &self,
         message: Vec<u8>,
@@ -139,7 +139,7 @@ impl RawX509Signer for RustRawX509Signer {
     /// Create a signature for the given message using our private key
     ///
     /// Returns (key ID, signature)
-    #[cfg(target_family = "wasm")]
+    #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
     fn sign(
         &self,
         message: Vec<u8>,

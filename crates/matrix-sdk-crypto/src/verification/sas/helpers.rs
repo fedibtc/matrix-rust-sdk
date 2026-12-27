@@ -476,7 +476,7 @@ pub fn get_decimal(
     bytes.decimals()
 }
 
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(all(test, not(all(target_family = "wasm", not(target_os = "wasi")))))]
 mod tests {
     use ruma::{
         events::key::verification::start::ToDeviceKeyVerificationStartEventContent, serde::Base64,

@@ -333,15 +333,11 @@ impl SecretStorageKey {
         let mut rng = rng();
         let salt = Alphanumeric.sample_string(&mut rng, Self::DEFAULT_KEY_ID_LEN);
 
-        pbkdf2::<Hmac<Sha512>>(
+        pbkdf2_sha512(
             passphrase.as_bytes(),
             salt.as_bytes(),
             Self::DEFAULT_PBKDF_ITERATIONS,
             key.as_mut_slice(),
-        )
-        .expect(
-            "We should be able to expand a passphrase of any length due to \
-             HMAC being able to be initialized with any input size",
         );
 
         let key_id = Alphanumeric.sample_string(&mut rng, Self::DEFAULT_KEY_ID_LEN);
@@ -395,7 +391,7 @@ impl SecretStorageKey {
         passphrase_info: &PassPhrase,
     ) -> Result<Self, DecodeError> {
         let mut key = Box::new([0u8; 32]);
-        pbkdf2::<Hmac<Sha512>>(
+        pbkdf2_sha512(
             passphrase.as_bytes(),
             passphrase_info.salt.as_bytes(),
             passphrase_info
@@ -403,10 +399,6 @@ impl SecretStorageKey {
                 .try_into()
                 .map_err(|_| DecodeError::KdfIterationCount(passphrase_info.iterations))?,
             key.as_mut_slice(),
-        )
-        .expect(
-            "We should be able to expand a passphrase of any length due to \
-             HMAC being able to be initialized with any input size",
         );
 
         let key = Self { storage_key_info: key_info.to_owned(), secret_key: key };
@@ -961,4 +953,15 @@ mod test {
             "We should correctly detect a unsupported algorithm"
         );
     }
+}
+
+fn pbkdf2_sha512(password: &[u8], salt: &[u8], rounds: u32, out: &mut [u8]) {
+    #[cfg(target_os = "wasi")]
+    if chat_kdf::derive(12, password, salt, rounds, out) {
+        return;
+    }
+    pbkdf2::<Hmac<Sha512>>(password, salt, rounds, out).expect(
+        "We should be able to expand a passphrase of any length due to \
+         HMAC being able to be initialized with any input size",
+    );
 }

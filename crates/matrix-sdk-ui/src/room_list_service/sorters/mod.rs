@@ -37,7 +37,7 @@ pub trait Sorter: Fn(&RoomListItem, &RoomListItem) -> Ordering {}
 impl<F> Sorter for F where F: Fn(&RoomListItem, &RoomListItem) -> Ordering {}
 
 /// Type alias for a boxed sorter function.
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 pub type BoxedSorterFn = Box<dyn Sorter + Send + Sync>;
-#[cfg(target_family = "wasm")]
+#[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
 pub type BoxedSorterFn = Box<dyn Sorter>;

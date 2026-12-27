@@ -38,11 +38,11 @@ thiserror.workspace = true
 tracing.workspace = true
 uniffi = { workspace = true, optional = true }
 
-[target.'cfg(not(target_family = "wasm"))'.dependencies]
+[target.'cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))'.dependencies]
 # Enable the test macro.
 tokio = { workspace = true, features = ["rt", "time", "macros"] }
 
-[target.'cfg(target_family = "wasm")'.dependencies]
+[target.'cfg(all(target_family = "wasm", not(target_os = "wasi")))'.dependencies]
 futures-executor.workspace = true
 futures-util = { workspace = true, features = ["channel"] }
 gloo-timers = { workspace = true, features = ["futures"] }
@@ -61,7 +61,7 @@ matrix-sdk-test-utils.workspace = true
 proptest.workspace = true
 wasm-bindgen-test.workspace = true
 
-[target.'cfg(target_family = "wasm")'.dev-dependencies]
+[target.'cfg(all(target_family = "wasm", not(target_os = "wasi")))'.dev-dependencies]
 # Enable the JS feature for getrandom.
 getrandom = { workspace = true, default-features = false, features = ["wasm_js"] }
 getrandom3 = { version = "0.3.4", package = "getrandom", default-features = false, features = ["wasm_js"] }

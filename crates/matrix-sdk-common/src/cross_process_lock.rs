@@ -728,7 +728,7 @@ impl CrossProcessLockConfig {
 }
 
 #[cfg(test)]
-#[cfg(not(target_family = "wasm"))] // These tests require tokio::time, which is not implemented on wasm.
+#[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))] // These tests require tokio::time, which is not implemented on wasm.
 mod tests {
     use std::{
         collections::HashMap,

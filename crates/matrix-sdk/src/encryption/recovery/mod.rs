@@ -814,7 +814,7 @@ impl IdentityResetHandle {
 }
 
 // The http mocking library is not supported for wasm32
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(all(test, not(all(target_family = "wasm", not(target_os = "wasi")))))]
 pub(crate) mod tests {
     use assert_matches::assert_matches;
     use matrix_sdk_test::async_test;

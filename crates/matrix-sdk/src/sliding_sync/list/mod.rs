@@ -194,9 +194,9 @@ pub(super) struct SlidingSyncListInner {
     state: SharedObservable<SlidingSyncListLoadingState>,
 
     /// Does this list require a timeout?
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
     requires_timeout: Arc<dyn Fn(&SlidingSyncListRequestGenerator) -> PollTimeout + Send + Sync>,
-    #[cfg(target_family = "wasm")]
+    #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
     requires_timeout: Arc<dyn Fn(&SlidingSyncListRequestGenerator) -> PollTimeout>,
 
     /// Any filters to apply to the query.

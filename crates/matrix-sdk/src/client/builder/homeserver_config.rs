@@ -239,7 +239,7 @@ pub(super) async fn get_supported_versions(
         .await
 }
 
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(all(test, not(all(target_family = "wasm", not(target_os = "wasi")))))]
 mod tests {
     use assert_matches::assert_matches;
     use matrix_sdk_test::async_test;

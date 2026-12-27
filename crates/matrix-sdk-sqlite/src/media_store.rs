@@ -36,10 +36,7 @@ use matrix_sdk_base::{
 use matrix_sdk_store_encryption::StoreCipher;
 use ruma::{MilliSecondsSinceUnixEpoch, MxcUri, time::SystemTime};
 use rusqlite::{OptionalExtension, params_from_iter};
-use tokio::{
-    fs,
-    sync::{Mutex, OwnedMutexGuard},
-};
+use tokio::sync::{Mutex, OwnedMutexGuard};
 use tracing::{debug, instrument};
 
 use crate::{
@@ -126,7 +123,10 @@ impl SqliteMediaStore {
 
         let _timer = timer!("open_with_config");
 
-        fs::create_dir_all(&config.path).await.map_err(OpenStoreError::CreateDir)?;
+        #[cfg(not(target_os = "wasi"))]
+        tokio::fs::create_dir_all(&config.path).await.map_err(OpenStoreError::CreateDir)?;
+        #[cfg(target_os = "wasi")]
+        std::fs::create_dir_all(&config.path).map_err(OpenStoreError::CreateDir)?;
 
         let db_path = config.path.join(DATABASE_NAME);
         let pool_config = config.pool_config();
@@ -469,8 +469,8 @@ impl MediaStore for SqliteMediaStore {
     }
 }
 
-#[cfg_attr(target_family = "wasm", async_trait(?Send))]
-#[cfg_attr(not(target_family = "wasm"), async_trait)]
+#[cfg_attr(all(target_family = "wasm", not(target_os = "wasi")), async_trait(?Send))]
+#[cfg_attr(not(all(target_family = "wasm", not(target_os = "wasi"))), async_trait)]
 impl MediaStoreInner for SqliteMediaStore {
     type Error = Error;
 

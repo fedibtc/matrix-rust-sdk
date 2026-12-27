@@ -46,10 +46,7 @@ use ruma::{
 use rusqlite::{
     OptionalExtension, ToSql, Transaction, TransactionBehavior, params, params_from_iter,
 };
-use tokio::{
-    fs,
-    sync::{Mutex, OwnedMutexGuard},
-};
+use tokio::sync::{Mutex, OwnedMutexGuard};
 use tracing::{debug, error, instrument, trace};
 
 use crate::{
@@ -211,7 +208,10 @@ impl SqliteEventCacheStore {
 
         let _timer = timer!("open_with_config");
 
-        fs::create_dir_all(&config.path).await.map_err(OpenStoreError::CreateDir)?;
+        #[cfg(not(target_os = "wasi"))]
+        tokio::fs::create_dir_all(&config.path).await.map_err(OpenStoreError::CreateDir)?;
+        #[cfg(target_os = "wasi")]
+        std::fs::create_dir_all(&config.path).map_err(OpenStoreError::CreateDir)?;
 
         let db_path = config.path.join(DATABASE_NAME);
         let pool_config = config.pool_config();
@@ -1192,14 +1192,13 @@ impl EventCacheStore for SqliteEventCacheStore {
                 //
                 // The current solution is to run two queries:
                 //
-                // - one to get each chunk and its number of events, by doing a
-                //   single `SELECT` query over the `event_chunks` table,
-                //   grouping by chunk ids. This gives us a list of `(chunk_id,
-                //   num_events)` pairs, which can be transformed into a
+                // - one to get each chunk and its number of events, by doing a single `SELECT`
+                //   query over the `event_chunks` table, grouping by chunk ids. This gives us a
+                //   list of `(chunk_id, num_events)` pairs, which can be transformed into a
                 //   hashmap.
-                // - one to get each chunk's metadata (id, previous, next, type)
-                //   from the database with a `SELECT`, and then use the hashmap
-                //   to get the number of events.
+                // - one to get each chunk's metadata (id, previous, next, type) from the
+                //   database with a `SELECT`, and then use the hashmap to get the number of
+                //   events.
                 //
                 // This strategy minimizes the number of queries to the
                 // database, and keeps them super simple, while doing a bit more

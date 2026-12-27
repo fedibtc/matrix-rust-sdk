@@ -251,7 +251,12 @@ pub enum CrossProcessRefreshLockError {
     DuplicatedLock,
 }
 
-#[cfg(all(test, feature = "e2e-encryption", feature = "sqlite", not(target_family = "wasm")))]
+#[cfg(all(
+    test,
+    feature = "e2e-encryption",
+    feature = "sqlite",
+    not(all(target_family = "wasm", not(target_os = "wasi")))
+))]
 mod tests {
 
     use anyhow::Context as _;

@@ -1533,7 +1533,7 @@ mod tests {
 
     use assert_matches::assert_matches;
     use futures_util::future::{self, Either};
-    #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+    #[cfg(all(target_family = "wasm", not(target_os = "wasi"), target_os = "unknown"))]
     use gloo_timers::future::sleep;
     use matrix_sdk_common::executor::spawn;
     use matrix_sdk_test::{async_test, event_factory::EventFactory};
@@ -1553,7 +1553,7 @@ mod tests {
     use serde_json::json;
     use similar_asserts::assert_eq;
     use tokio::sync::Mutex;
-    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+    #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"), target_os = "unknown")))]
     use tokio::time::sleep;
 
     use super::{BaseRoomInfo, LatestEventValue, RoomInfo, SyncInfo};
@@ -2175,14 +2175,14 @@ mod tests {
     struct Elapsed;
 
     async fn timeout<F: Future + Unpin>(duration: Duration, f: F) -> Result<F::Output, Elapsed> {
-        #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+        #[cfg(all(target_family = "wasm", not(target_os = "wasi"), target_os = "unknown"))]
         {
             match future::select(sleep(duration), f).await {
                 Either::Left(_) => return Err(Elapsed),
                 Either::Right((output, _)) => Ok(output),
             }
         }
-        #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+        #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"), target_os = "unknown")))]
         {
             tokio::time::timeout(duration, f).await.map_err(|_| Elapsed)
         }

@@ -958,7 +958,11 @@ mod tests {
         assert!(values.is_sorted());
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos", target_family = "wasm"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        all(target_family = "wasm", not(target_os = "wasi"))
+    ))]
     mod expiration {
         use std::{sync::atomic::Ordering, time::Duration};
 

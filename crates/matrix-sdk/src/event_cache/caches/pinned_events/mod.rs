@@ -822,7 +822,7 @@ fn compare_by_optional_timestamp(
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;

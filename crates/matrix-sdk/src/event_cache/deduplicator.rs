@@ -152,7 +152,7 @@ pub(super) struct DeduplicationOutcome {
 }
 
 #[cfg(test)]
-#[cfg(not(target_family = "wasm"))] // These tests uses the cross-process lock, so need time support.
+#[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))] // These tests uses the cross-process lock, so need time support.
 mod tests {
     use std::{ops::Not as _, sync::Arc};
 

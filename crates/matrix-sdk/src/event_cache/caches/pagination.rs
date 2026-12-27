@@ -372,9 +372,9 @@ pub(in super::super) trait PaginatedCache {
     /// Resetting the status and unloading events happen under the lock on the
     /// state. So `is_current`, which tells whether the status is still about
     /// the calling pagination, must be checked after having acquired this lock
-    /// and before changing anything: if the status is reset later, the cache has
-    /// since shrunk to its last chunk, and what this call has loaded may be
-    /// gone.
+    /// and before changing anything: if the status is reset later, the cache
+    /// has since shrunk to its last chunk, and what this call has loaded
+    /// may be gone.
     fn load_more_events_backwards(
         &self,
         is_current: impl Fn() -> bool + SendOutsideWasm + SyncOutsideWasm,
@@ -518,7 +518,7 @@ pub(in super::super) enum LoadMoreEventsBackwardsOutcome {
     Events { events: Vec<Event>, reached_start: bool },
 }
 
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(all(test, not(all(target_family = "wasm", not(target_os = "wasi")))))]
 mod tests {
     use std::{
         collections::VecDeque,

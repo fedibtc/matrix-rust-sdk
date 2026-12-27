@@ -30,9 +30,9 @@ struct SlidingSyncListCachedData {
 #[derive(Clone)]
 pub struct SlidingSyncListBuilder {
     sync_mode: SlidingSyncMode,
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
     requires_timeout: Arc<dyn Fn(&SlidingSyncListRequestGenerator) -> PollTimeout + Send + Sync>,
-    #[cfg(target_family = "wasm")]
+    #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
     requires_timeout: Arc<dyn Fn(&SlidingSyncListRequestGenerator) -> PollTimeout>,
     required_state: Vec<(StateEventType, String)>,
     filters: Option<http::request::ListFilters>,
@@ -46,9 +46,9 @@ pub struct SlidingSyncListBuilder {
     /// `FrozenSlidingSyncList`.
     reloaded_cached_data: Option<SlidingSyncListCachedData>,
 
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
     once_built: Arc<Box<dyn Fn(SlidingSyncList) -> SlidingSyncList + Send + Sync>>,
-    #[cfg(target_family = "wasm")]
+    #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
     once_built: Arc<Box<dyn Fn(SlidingSyncList) -> SlidingSyncList>>,
 }
 
@@ -97,7 +97,7 @@ impl SlidingSyncListBuilder {
     /// If the list was cached, then the cached fields won't be available in
     /// this callback. Use the streams to get published versions of the cached
     /// fields, once they've been set.
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
     pub fn once_built<C>(mut self, callback: C) -> Self
     where
         C: Fn(SlidingSyncList) -> SlidingSyncList + Send + Sync + 'static,
@@ -111,7 +111,7 @@ impl SlidingSyncListBuilder {
     /// If the list was cached, then the cached fields won't be available in
     /// this callback. Use the streams to get published versions of the cached
     /// fields, once they've been set.
-    #[cfg(target_family = "wasm")]
+    #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
     pub fn once_built<C>(mut self, callback: C) -> Self
     where
         C: Fn(SlidingSyncList) -> SlidingSyncList + 'static,
@@ -131,7 +131,7 @@ impl SlidingSyncListBuilder {
     ///
     /// A list requires a `timeout` query if and only if we want the server to
     /// wait on new updates, i.e. to do a long-polling.
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
     pub fn requires_timeout<F>(mut self, f: F) -> Self
     where
         F: Fn(&SlidingSyncListRequestGenerator) -> PollTimeout + Send + Sync + 'static,
@@ -145,7 +145,7 @@ impl SlidingSyncListBuilder {
     ///
     /// A list requires a `timeout` query if and only if we want the server to
     /// wait on new updates, i.e. to do a long-polling.
-    #[cfg(target_family = "wasm")]
+    #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
     pub fn requires_timeout<F>(mut self, f: F) -> Self
     where
         F: Fn(&SlidingSyncListRequestGenerator) -> PollTimeout + 'static,

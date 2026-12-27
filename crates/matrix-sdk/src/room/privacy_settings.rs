@@ -194,7 +194,7 @@ impl<'a> RoomPrivacySettings<'a> {
     }
 }
 
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(all(test, not(all(target_family = "wasm", not(target_os = "wasi")))))]
 mod tests {
     use std::{ops::Not, time::Duration};
 

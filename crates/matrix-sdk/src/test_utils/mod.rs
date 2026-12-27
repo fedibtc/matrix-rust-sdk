@@ -11,12 +11,12 @@ use strass::assert_let;
 use url::Url;
 
 pub mod client;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 pub mod mocks;
 
 // Expose `wiremock` to users who make use of this testing-only submodule, so as
 // to make sure they're using a semver-compatible version of `wiremock`.
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 pub use wiremock;
 
 use self::client::mock_matrix_session;
@@ -73,7 +73,7 @@ pub async fn logged_in_client(homeserver_url: Option<String>) -> Client {
 }
 
 /// Like [`test_client_builder`], but with a mocked server too.
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 pub async fn test_client_builder_with_server() -> (ClientBuilder, wiremock::MockServer) {
     let server = wiremock::MockServer::start().await;
     let builder = test_client_builder(Some(server.uri()));
@@ -81,7 +81,7 @@ pub async fn test_client_builder_with_server() -> (ClientBuilder, wiremock::Mock
 }
 
 /// Like [`no_retry_test_client`], but with a mocked server too.
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 pub async fn no_retry_test_client_with_server() -> (Client, wiremock::MockServer) {
     let server = wiremock::MockServer::start().await;
     let client = no_retry_test_client(Some(server.uri().to_string())).await;
@@ -89,7 +89,7 @@ pub async fn no_retry_test_client_with_server() -> (Client, wiremock::MockServer
 }
 
 /// Like [`logged_in_client`], but with a mocked server too.
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 pub async fn logged_in_client_with_server() -> (Client, wiremock::MockServer) {
     let server = wiremock::MockServer::start().await;
     let client = logged_in_client(Some(server.uri().to_string())).await;

@@ -29,8 +29,8 @@ use crate::media::{
 
 /// An abstract trait that can be used to implement different store backends for
 /// the media of the SDK.
-#[cfg_attr(target_family = "wasm", async_trait(?Send))]
-#[cfg_attr(not(target_family = "wasm"), async_trait)]
+#[cfg_attr(all(target_family = "wasm", not(target_os = "wasi")), async_trait(?Send))]
+#[cfg_attr(not(all(target_family = "wasm", not(target_os = "wasi"))), async_trait)]
 pub trait MediaStore: AsyncTraitDeps {
     /// The error type used by this media store.
     type Error: fmt::Debug + Into<MediaStoreError>;
@@ -177,8 +177,8 @@ pub trait MediaStore: AsyncTraitDeps {
 /// [`MediaRetentionPolicy`] by wrapping this in a [`MediaService`], and to
 /// simplify the implementation of tests by being able to have complete control
 /// over the `SystemTime`s provided to the store.
-#[cfg_attr(target_family = "wasm", async_trait(?Send))]
-#[cfg_attr(not(target_family = "wasm"), async_trait)]
+#[cfg_attr(all(target_family = "wasm", not(target_os = "wasi")), async_trait(?Send))]
+#[cfg_attr(not(all(target_family = "wasm", not(target_os = "wasi"))), async_trait)]
 pub trait MediaStoreInner: AsyncTraitDeps + Clone {
     /// The error type used by this media cache store.
     type Error: fmt::Debug + fmt::Display + Into<MediaStoreError>;
@@ -287,8 +287,8 @@ impl<T: fmt::Debug> fmt::Debug for EraseMediaStoreError<T> {
     }
 }
 
-#[cfg_attr(target_family = "wasm", async_trait(?Send))]
-#[cfg_attr(not(target_family = "wasm"), async_trait)]
+#[cfg_attr(all(target_family = "wasm", not(target_os = "wasi")), async_trait(?Send))]
+#[cfg_attr(not(all(target_family = "wasm", not(target_os = "wasi"))), async_trait)]
 impl<T: MediaStore> MediaStore for EraseMediaStoreError<T> {
     type Error = MediaStoreError;
 

@@ -118,7 +118,7 @@ macro_rules! timer {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
     #[matrix_sdk_test_macros::async_test]
     async fn test_timer_name() {
         use tracing::{Level, span};

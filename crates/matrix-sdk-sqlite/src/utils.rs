@@ -26,7 +26,11 @@ use deadpool_sync::InteractError;
 use itertools::Itertools;
 use matrix_sdk_store_encryption::{EncryptableValue, StoreCipher};
 use ruma::{OwnedEventId, OwnedRoomId, serde::Raw, time::SystemTime};
-use rusqlite::{OptionalExtension, Params, Row, Statement, Transaction, limits::Limit};
+#[cfg(target_os = "wasi")]
+use rusqlite::CachedStatement as Statement;
+#[cfg(not(target_os = "wasi"))]
+use rusqlite::Statement;
+use rusqlite::{OptionalExtension, Params, Row, Transaction, limits::Limit};
 use serde::{Serialize, de::DeserializeOwned};
 use tracing::{error, trace, warn};
 use vodozemac::base64_encode;
@@ -243,7 +247,15 @@ impl SqliteAsyncConnExt for SqliteAsyncConn {
         T: Send + 'static,
         F: FnOnce(Statement<'_>) -> rusqlite::Result<T> + Send + 'static,
     {
-        self.interact(move |conn| f(conn.prepare(sql.as_ref())?)).await.map_err(map_interact_err)?
+        self.interact(move |conn| {
+            #[cfg(not(target_os = "wasi"))]
+            let stmt = conn.prepare(sql.as_ref())?;
+            #[cfg(target_os = "wasi")]
+            let stmt = conn.prepare_cached(sql.as_ref())?;
+            f(stmt)
+        })
+        .await
+        .map_err(map_interact_err)?
     }
 
     async fn query_row<T, P, F>(
@@ -257,9 +269,15 @@ impl SqliteAsyncConnExt for SqliteAsyncConn {
         P: Params + Send + 'static,
         F: FnOnce(&Row<'_>) -> rusqlite::Result<T> + Send + 'static,
     {
-        self.interact(move |conn| conn.query_row(sql.as_ref(), params, f))
-            .await
-            .map_err(map_interact_err)?
+        self.interact(move |conn| {
+            #[cfg(target_os = "wasi")]
+            if sql.as_ref().starts_with("SELECT ") {
+                return conn.prepare_cached(sql.as_ref())?.query_row(params, f);
+            }
+            conn.query_row(sql.as_ref(), params, f)
+        })
+        .await
+        .map_err(map_interact_err)?
     }
 
     async fn query_one<T, P, F>(
@@ -273,9 +291,15 @@ impl SqliteAsyncConnExt for SqliteAsyncConn {
         P: Params + Send + 'static,
         F: FnOnce(&Row<'_>) -> rusqlite::Result<T> + Send + 'static,
     {
-        self.interact(move |conn| conn.query_one(sql.as_ref(), params, f))
-            .await
-            .map_err(map_interact_err)?
+        self.interact(move |conn| {
+            #[cfg(target_os = "wasi")]
+            if sql.as_ref().starts_with("SELECT ") {
+                return conn.prepare_cached(sql.as_ref())?.query_one(params, f);
+            }
+            conn.query_one(sql.as_ref(), params, f)
+        })
+        .await
+        .map_err(map_interact_err)?
     }
 
     async fn query_many<T, P, F>(
@@ -290,7 +314,10 @@ impl SqliteAsyncConnExt for SqliteAsyncConn {
         F: FnMut(&Row<'_>) -> rusqlite::Result<T> + Send + 'static,
     {
         self.interact(move |conn| {
+            #[cfg(not(target_os = "wasi"))]
             let mut stmt = conn.prepare(sql.as_ref())?;
+            #[cfg(target_os = "wasi")]
+            let mut stmt = conn.prepare_cached(sql.as_ref())?;
             stmt.query_and_then(params, f)?.collect()
         })
         .await
@@ -560,7 +587,17 @@ pub(crate) trait SqliteKeyValueStoreAsyncConnExt: SqliteAsyncConnExt {
 
         let cipher = if let Some(encrypted) = encrypted_cipher {
             match &secret {
-                Secret::PassPhrase(passphrase) => StoreCipher::import(passphrase, &encrypted)?,
+                Secret::PassPhrase(passphrase) => {
+                    // The other tasks of the wasm go on meanwhile.
+                    #[cfg(target_os = "wasi")]
+                    for _ in 0..1000 {
+                        if StoreCipher::is_import_ready(passphrase, &encrypted) {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                    StoreCipher::import(passphrase, &encrypted)?
+                }
                 Secret::Key(key) => StoreCipher::import_with_key(key.as_slice(), &encrypted)?,
                 Secret::HighEntropyPassPhrase { key, base64_variant } => {
                     // Element X apps used the passphrase-based secret variant

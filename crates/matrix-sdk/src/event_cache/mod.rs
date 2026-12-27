@@ -188,12 +188,12 @@ pub type Result<T> = std::result::Result<T, EventCacheError>;
 
 /// A callback that will be called every time a decrypted event is persisted to
 /// the event cache.
-#[cfg(target_family = "wasm")]
+#[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
 pub type EventHandler =
     Arc<dyn for<'a> Fn(&'a RoomId, &'a TimelineEvent) -> BoxFuture<'a, ()> + 'static>;
 /// A callback that will be called every time a decrypted event is persisted to
 /// the event cache.
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 pub type EventHandler =
     Arc<dyn for<'a> Fn(&'a RoomId, &'a TimelineEvent) -> BoxFuture<'a, ()> + Send + Sync + 'static>;
 
@@ -1195,7 +1195,7 @@ mod tests {
 
     /// Test that the event cache does not create reference cycles or tasks that
     /// retain its reference indefinitely, preventing it from being deallocated.
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
     #[async_test]
     async fn test_no_refcycle_event_cache_tasks() {
         let client = MockClientBuilder::new(None).build().await;

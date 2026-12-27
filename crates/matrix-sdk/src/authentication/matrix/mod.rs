@@ -94,7 +94,7 @@ impl MatrixAuth {
     /// # Errors
     ///
     /// Returns an error if the callback was already set before.
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
     pub fn set_session_reauth_callback<F, Fut, E>(&self, callback: F) -> Result<()>
     where
         F: Fn(SessionMeta) -> Fut + Send + Sync + 'static,
@@ -123,7 +123,7 @@ impl MatrixAuth {
     /// with the same account.
     ///
     /// See the non-wasm variant of this method for details.
-    #[cfg(target_family = "wasm")]
+    #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
     pub fn set_session_reauth_callback<F, Fut, E>(&self, callback: F) -> Result<()>
     where
         F: Fn(SessionMeta) -> Fut + 'static,

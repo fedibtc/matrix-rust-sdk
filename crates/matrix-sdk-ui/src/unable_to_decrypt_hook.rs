@@ -660,7 +660,7 @@ mod tests {
         }
     }
 
-    #[cfg(not(target_family = "wasm"))] // wasm32 has no time for that
+    #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))] // wasm32 has no time for that
     #[async_test]
     async fn test_delayed_utd() {
         // If I create a dummy hook,
@@ -705,7 +705,7 @@ mod tests {
         assert!(wrapper.pending_delayed.lock().unwrap().is_empty());
     }
 
-    #[cfg(not(target_family = "wasm"))] // wasm32 has no time for that
+    #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))] // wasm32 has no time for that
     #[async_test]
     async fn test_delayed_late_decryption() {
         // If I create a dummy hook,

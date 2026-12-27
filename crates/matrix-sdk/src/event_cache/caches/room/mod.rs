@@ -56,10 +56,10 @@ use super::{
 use crate::room::WeakRoom;
 
 /// A callback to fire when a batch of events has been persisted.
-#[cfg(target_family = "wasm")]
+#[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
 pub(in super::super) type OnBatchPersisted =
     Arc<dyn for<'a> Fn(Vec<&'a Event>) -> BoxFuture<'a, ()>>;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 pub(in super::super) type OnBatchPersisted =
     Arc<dyn for<'a> Fn(Vec<&'a Event>) -> BoxFuture<'a, ()> + Send + Sync>;
 
@@ -867,7 +867,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, not(target_family = "wasm")))] // This uses the cross-process lock, so needs time support.
+#[cfg(all(test, not(all(target_family = "wasm", not(target_os = "wasi")))))] // This uses the cross-process lock, so needs time support.
 mod timed_tests {
     use std::{
         ops::Not,

@@ -469,7 +469,7 @@ pub enum SenderError {
     CannotSend,
 }
 
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(all(test, not(all(target_family = "wasm", not(target_os = "wasi")))))]
 mod tests {
     use matrix_sdk_test::async_test;
     use serde_json::json;

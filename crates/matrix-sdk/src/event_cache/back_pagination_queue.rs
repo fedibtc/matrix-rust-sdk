@@ -620,7 +620,7 @@ async fn run_request(
     BackPaginationRunResult { reason }
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(test, not(all(target_arch = "wasm32", not(target_os = "wasi")))))]
 mod tests {
     use std::{collections::HashMap, ops::ControlFlow};
 

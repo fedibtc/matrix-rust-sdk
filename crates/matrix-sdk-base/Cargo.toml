@@ -127,10 +127,10 @@ similar-asserts.workspace = true
 strass.workspace = true
 stream_assert.workspace = true
 
-[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+[target.'cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))'.dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 
-[target.'cfg(target_family = "wasm")'.dev-dependencies]
+[target.'cfg(all(target_family = "wasm", not(target_os = "wasi")))'.dev-dependencies]
 wasm-bindgen-test.workspace = true
 getrandom3 = { version = "0.3.4", package = "getrandom", default-features = false, features = ["wasm_js"] }
 gloo-timers = { workspace = true, features = ["futures"] }

@@ -33,6 +33,8 @@ mod media_store;
 #[cfg(feature = "state-store")]
 mod state_store;
 mod utils;
+#[cfg(target_os = "wasi")]
+mod wasi;
 use std::{
     cmp::max,
     fmt,

@@ -183,7 +183,10 @@ use oauth2::{
     basic::BasicClient as OAuthClient,
 };
 pub use oauth2::{ClientId, CsrfToken};
+#[cfg(not(target_os = "wasi"))]
 use oauth2_reqwest::ReqwestClient;
+#[cfg(target_os = "wasi")]
+use reqwest::Client as ReqwestClient;
 use ruma::{
     DeviceId, OwnedDeviceId,
     api::client::discovery::get_authorization_server_metadata::{
@@ -205,7 +208,7 @@ mod http_client;
 #[cfg(feature = "e2e-encryption")]
 pub mod qrcode;
 pub mod registration;
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(all(test, not(all(target_family = "wasm", not(target_os = "wasi")))))]
 mod tests;
 
 #[cfg(feature = "e2e-encryption")]

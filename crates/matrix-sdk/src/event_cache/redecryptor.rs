@@ -757,10 +757,32 @@ impl EventCacheInner {
         // Let's attempt to update their encryption info.
         let mut updated_events = Vec::with_capacity(events.len());
 
+        // On WASI, avoid loading and unpickling the same inbound session once
+        // per event: consecutive events with the same session and sender share
+        // the answer. A lookup for another sender can store a better owner of
+        // the session, so older answers must not be reused.
+        #[cfg(target_os = "wasi")]
+        let mut previous = None;
+
         for (event_id, mut event) in events {
             if let Some(session_id) = event.encryption_info.session_id() {
+                #[cfg(not(target_os = "wasi"))]
                 let new_encryption_info =
                     room.get_encryption_info(session_id, &event.encryption_info.sender).await;
+                #[cfg(target_os = "wasi")]
+                let new_encryption_info = {
+                    let key = (session_id.to_owned(), event.encryption_info.sender.clone());
+                    match previous.take() {
+                        Some((previous_key, info)) if previous_key == key => {
+                            previous = Some((key, info));
+                        }
+                        _ => {
+                            let info = room.get_encryption_info(session_id, &key.1).await;
+                            previous = info.map(|info| (key, info));
+                        }
+                    }
+                    previous.as_ref().map(|(_, info)| info.clone())
+                };
 
                 // Only create a replacement if the encryption info actually
                 // changed.
@@ -1276,7 +1298,7 @@ pub(super) async fn try_decrypt_in_place(event: &mut TimelineEvent, room: Option
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 #[cfg(test)]
 mod tests {
     #[cfg(feature = "sqlite")]

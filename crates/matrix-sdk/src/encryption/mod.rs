@@ -14,7 +14,7 @@
 // limitations under the License.
 
 #![doc = include_str!("../docs/encryption.md")]
-#![cfg_attr(target_family = "wasm", allow(unused_imports))]
+#![cfg_attr(all(target_family = "wasm", not(target_os = "wasi")), allow(unused_imports))]
 
 #[cfg(feature = "experimental-send-custom-to-device")]
 use std::{collections::BTreeSet, ops::Deref};
@@ -1876,7 +1876,7 @@ impl Encryption {
     ///     .await?;
     /// # anyhow::Ok(()) };
     /// ```
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
     pub async fn export_room_keys(
         &self,
         path: PathBuf,
@@ -1897,8 +1897,10 @@ impl Encryption {
             Ok(())
         };
 
-        let task = tokio::task::spawn_blocking(encrypt);
-        task.await.expect("Task join error")
+        #[cfg(target_os = "wasi")]
+        return encrypt();
+        #[cfg(not(target_os = "wasi"))]
+        tokio::task::spawn_blocking(encrypt).await.expect("Task join error")
     }
 
     /// Import E2EE keys from the given file path.
@@ -1937,7 +1939,7 @@ impl Encryption {
     /// );
     /// # anyhow::Ok(()) };
     /// ```
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
     pub async fn import_room_keys(
         &self,
         path: PathBuf,
@@ -1952,8 +1954,10 @@ impl Encryption {
             matrix_sdk_base::crypto::decrypt_room_key_export(file, &passphrase)
         };
 
-        let task = tokio::task::spawn_blocking(decrypt);
-        let import = task.await.expect("Task join error")?;
+        #[cfg(target_os = "wasi")]
+        let import = decrypt()?;
+        #[cfg(not(target_os = "wasi"))]
+        let import = tokio::task::spawn_blocking(decrypt).await.expect("Task join error")?;
 
         let ret = olm.store().import_exported_room_keys(import, |_, _| {}).await?;
 
@@ -2502,7 +2506,7 @@ impl Encryption {
     }
 }
 
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(all(test, not(all(target_family = "wasm", not(target_os = "wasi")))))]
 mod tests {
     use std::{
         ops::Not,

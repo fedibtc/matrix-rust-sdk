@@ -300,7 +300,7 @@ fn age_of(ts: MilliSecondsSinceUnixEpoch) -> Option<Duration> {
     ts.to_system_time()?.elapsed().ok()
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(test, not(all(target_arch = "wasm32", not(target_os = "wasi")))))]
 mod tests {
     use std::time::Duration;
 

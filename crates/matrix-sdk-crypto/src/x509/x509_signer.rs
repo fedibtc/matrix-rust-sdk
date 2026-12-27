@@ -186,7 +186,7 @@ impl X509Signer {
 /// and platform-specific implementations.
 pub trait RawX509Signer: std::fmt::Debug + Send + Sync {
     /// Create a signature for the given message using our private key
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
     fn sign(
         &self,
         message: Vec<u8>,
@@ -194,7 +194,7 @@ pub trait RawX509Signer: std::fmt::Debug + Send + Sync {
 
     // (On WASM this is identical except the return value is not Send)
     /// Create a signature for the given message using our private key
-    #[cfg(target_family = "wasm")]
+    #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
     fn sign(
         &self,
         message: Vec<u8>,

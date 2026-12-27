@@ -58,7 +58,7 @@ pub(crate) struct BackupUploadingTask {
 
 impl Drop for BackupUploadingTask {
     fn drop(&mut self) {
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
         self.join_handle.abort();
     }
 }
@@ -137,7 +137,7 @@ pub(crate) struct BackupDownloadTask {
 
 impl Drop for BackupDownloadTask {
     fn drop(&mut self) {
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
         self.join_handle.abort();
     }
 }
@@ -598,7 +598,7 @@ impl BundleReceiverTask {
     }
 }
 
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(all(test, not(all(target_family = "wasm", not(target_os = "wasi")))))]
 mod test {
     use matrix_sdk_test::async_test;
     #[cfg(not(feature = "experimental-encrypted-state-events"))]

@@ -201,7 +201,7 @@ fn wrap_room_member_events(
     (drop_guard, ReceiverStream::new(receiver))
 }
 
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(all(test, not(all(target_family = "wasm", not(target_os = "wasi")))))]
 mod tests {
     use std::{pin::pin, time::Duration};
 

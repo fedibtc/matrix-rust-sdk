@@ -24,7 +24,7 @@ use bytes::Bytes;
 use bytesize::ByteSize;
 use eyeball::SharedObservable;
 use http::header::CONTENT_LENGTH;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 use reqwest::Certificate;
 use reqwest::tls;
 use ruma::api::{IncomingResponseExt as _, OutgoingRequest, error::FromHttpResponseError};
@@ -167,6 +167,8 @@ impl HttpClient {
 
         send_request
             .retry(make_backoff(&config))
+            // `backon` takes the browser's timer on every wasm32 target.
+            .sleep(tokio::time::sleep)
             .adjust(|err, backon_suggested_timeout| {
                 adjust_backoff(err, backon_suggested_timeout, has_retry_limit)
             })
@@ -177,7 +179,7 @@ impl HttpClient {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 #[derive(Clone, Debug)]
 pub(crate) struct HttpSettings {
     pub(crate) disable_ssl_verification: bool,
@@ -189,7 +191,7 @@ pub(crate) struct HttpSettings {
     pub(crate) disable_built_in_root_certificates: bool,
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 impl Default for HttpSettings {
     fn default() -> Self {
         Self {
@@ -204,7 +206,7 @@ impl Default for HttpSettings {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 impl HttpSettings {
     /// Build a client with the specified configuration.
     pub(crate) fn make_client(&self) -> Result<reqwest::Client, HttpError> {

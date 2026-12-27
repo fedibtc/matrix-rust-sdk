@@ -105,7 +105,7 @@ impl KnockRequestMemberInfo {
 }
 
 // The http mocking library is not supported for wasm32
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(all(test, not(all(target_family = "wasm", not(target_os = "wasi")))))]
 mod tests {
     use matrix_sdk_test::{JoinedRoomBuilder, async_test, event_factory::EventFactory};
     use ruma::{

@@ -111,9 +111,9 @@ pub trait Filter: Fn(&RoomListItem) -> bool {}
 impl<F> Filter for F where F: Fn(&RoomListItem) -> bool {}
 
 /// Type alias for a boxed filter function.
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 pub type BoxedFilterFn = Box<dyn Filter + Send + Sync>;
-#[cfg(target_family = "wasm")]
+#[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
 pub type BoxedFilterFn = Box<dyn Filter>;
 
 /// Normalize a string, i.e. decompose it into NFD (Normalization Form D, i.e. a

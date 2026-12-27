@@ -18,7 +18,11 @@ use matrix_sdk_base::BoxFuture;
 use oauth2::{
     AsyncHttpClient, ErrorResponse, HttpClientError, HttpRequest, HttpResponse, RequestTokenError,
 };
+#[cfg(not(target_os = "wasi"))]
 use oauth2_reqwest::ReqwestClient;
+// On wasm32, `oauth2_reqwest` returns futures that are not `Send`.
+#[cfg(target_os = "wasi")]
+use reqwest::Client as ReqwestClient;
 
 /// An HTTP client for making OAuth 2.0 requests.
 #[derive(Debug, Clone)]
@@ -55,7 +59,24 @@ impl<'c> AsyncHttpClient<'c> for OAuthHttpClient {
                 request
             };
 
+            #[cfg(not(target_os = "wasi"))]
             let response = self.inner.call(request).await?;
+            #[cfg(target_os = "wasi")]
+            let response = {
+                let response = self
+                    .inner
+                    .execute(request.try_into().map_err(Box::new)?)
+                    .await
+                    .map_err(Box::new)?;
+                let mut builder =
+                    http::Response::builder().status(response.status()).version(response.version());
+                for (name, value) in response.headers() {
+                    builder = builder.header(name, value);
+                }
+                builder
+                    .body(response.bytes().await.map_err(Box::new)?.to_vec())
+                    .map_err(HttpClientError::Http)?
+            };
 
             Ok(response)
         })

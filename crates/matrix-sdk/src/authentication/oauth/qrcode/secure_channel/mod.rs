@@ -399,7 +399,7 @@ impl EstablishedSecureChannel {
     }
 }
 
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(all(test, not(all(target_family = "wasm", not(target_os = "wasi")))))]
 pub(super) mod test {
     use std::{
         collections::HashMap,

@@ -383,6 +383,21 @@ impl StoreCipher {
         ret
     }
 
+    #[cfg(target_os = "wasi")]
+    /// Whether [`StoreCipher::import`] can go on without slow math. The first
+    /// call starts the key derivation outside of the wasm, where that exists.
+    pub fn is_import_ready(passphrase: &str, encrypted: &[u8]) -> bool {
+        let Ok(encrypted) = rmp_serde::from_slice::<EncryptedStoreCipher>(encrypted) else {
+            return true;
+        };
+        match encrypted.kdf_info {
+            KdfInfo::Pbkdf2ToChaCha20Poly1305 { rounds, kdf_salt } => {
+                chat_kdf::is_derived(passphrase.as_bytes(), &kdf_salt, rounds)
+            }
+            _ => true,
+        }
+    }
+
     /// Hash a key before it is inserted into the key/value store.
     ///
     /// This prevents the key names from leaking to parties which do not have
@@ -420,6 +435,10 @@ impl StoreCipher {
     /// # anyhow::Ok(()) };
     /// ```
     pub fn hash_key(&self, table_name: &str, key: &[u8]) -> [u8; 32] {
+        #[cfg(target_os = "wasi")]
+        if let Some(hash) = chat_kdf::hash_key(self.inner.mac_key_seed(), table_name, key) {
+            return hash;
+        }
         let mac_key = self.inner.get_mac_key_for_table(table_name);
 
         mac_key.mac(key).into()
@@ -493,6 +512,13 @@ impl StoreCipher {
         D: EncryptableValue,
     {
         let nonce = Keys::get_nonce();
+        #[cfg(target_os = "wasi")]
+        if let Some(ciphertext) =
+            chat_kdf::seal(&self.inner.encryption_key, &nonce, data.as_bytes())
+        {
+            data.zeroiize();
+            return Ok(EncryptedValue { version: VERSION, ciphertext, nonce });
+        }
         let cipher = XChaCha20Poly1305::new(self.inner.encryption_key());
 
         let ciphertext = cipher.encrypt(XNonce::cast_from_core(&nonce), data.as_bytes())?;
@@ -643,6 +669,12 @@ impl StoreCipher {
             return Err(Error::Version(VERSION, value.version));
         }
 
+        #[cfg(target_os = "wasi")]
+        if let Some(opened) =
+            chat_kdf::open(&self.inner.encryption_key, &value.nonce, &value.ciphertext)
+        {
+            return opened.map_err(|()| Error::Encryption(EncryptionError));
+        }
         let cipher = XChaCha20Poly1305::new(self.inner.encryption_key());
         let nonce = XNonce::cast_from_core(&value.nonce);
         Ok(cipher.decrypt(nonce, value.ciphertext.as_ref())?)
@@ -651,6 +683,10 @@ impl StoreCipher {
     /// Expand the given passphrase into a KEY_SIZE long key.
     fn expand_key(passphrase: &str, salt: &[u8], rounds: u32) -> Box<[u8; 32]> {
         let mut key = Box::new([0u8; 32]);
+        #[cfg(target_os = "wasi")]
+        if chat_kdf::derive(11, passphrase.as_bytes(), salt, rounds, key.deref_mut()) {
+            return key;
+        }
         pbkdf2::<Hmac<Sha256>>(passphrase.as_bytes(), salt, rounds, key.deref_mut()).expect(
             "We should be able to expand a passphrase of any length due to \
              HMAC being able to be initialized with any input size",

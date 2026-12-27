@@ -67,8 +67,8 @@ use crate::{
 
 /// An abstract state store trait that can be used to implement different stores
 /// for the SDK.
-#[cfg_attr(target_family = "wasm", async_trait(?Send))]
-#[cfg_attr(not(target_family = "wasm"), async_trait)]
+#[cfg_attr(all(target_family = "wasm", not(target_os = "wasi")), async_trait(?Send))]
+#[cfg_attr(not(all(target_family = "wasm", not(target_os = "wasi"))), async_trait)]
 pub trait StateStore: AsyncTraitDeps {
     /// The error type used by this state store.
     type Error: fmt::Debug + Into<StoreError> + From<serde_json::Error>;
@@ -554,8 +554,8 @@ pub trait StateStore: AsyncTraitDeps {
     async fn get_size(&self) -> Result<Option<usize>, Self::Error>;
 }
 
-#[cfg_attr(target_family = "wasm", async_trait(?Send))]
-#[cfg_attr(not(target_family = "wasm"), async_trait)]
+#[cfg_attr(all(target_family = "wasm", not(target_os = "wasi")), async_trait(?Send))]
+#[cfg_attr(not(all(target_family = "wasm", not(target_os = "wasi"))), async_trait)]
 impl<T: StateStore> StateStore for &T {
     type Error = T::Error;
 
@@ -876,8 +876,8 @@ impl<T: StateStore> StateStore for &T {
     }
 }
 
-#[cfg_attr(target_family = "wasm", async_trait(?Send))]
-#[cfg_attr(not(target_family = "wasm"), async_trait)]
+#[cfg_attr(all(target_family = "wasm", not(target_os = "wasi")), async_trait(?Send))]
+#[cfg_attr(not(all(target_family = "wasm", not(target_os = "wasi"))), async_trait)]
 impl<T: StateStore + ?Sized> StateStore for Arc<T> {
     type Error = T::Error;
 
@@ -1212,8 +1212,8 @@ impl<T: fmt::Debug> fmt::Debug for EraseStateStoreError<T> {
     }
 }
 
-#[cfg_attr(target_family = "wasm", async_trait(?Send))]
-#[cfg_attr(not(target_family = "wasm"), async_trait)]
+#[cfg_attr(all(target_family = "wasm", not(target_os = "wasi")), async_trait(?Send))]
+#[cfg_attr(not(all(target_family = "wasm", not(target_os = "wasi"))), async_trait)]
 impl<T: StateStore> StateStore for EraseStateStoreError<T> {
     type Error = StoreError;
 
@@ -1615,8 +1615,8 @@ impl<T: StateStore> SaveLockedStateStore<T> {
     }
 }
 
-#[cfg_attr(target_family = "wasm", async_trait(?Send))]
-#[cfg_attr(not(target_family = "wasm"), async_trait)]
+#[cfg_attr(all(target_family = "wasm", not(target_os = "wasi")), async_trait(?Send))]
+#[cfg_attr(not(all(target_family = "wasm", not(target_os = "wasi"))), async_trait)]
 impl<T: StateStore> StateStore for SaveLockedStateStore<T> {
     type Error = T::Error;
 
@@ -1942,8 +1942,8 @@ impl<T: StateStore> StateStore for SaveLockedStateStore<T> {
 }
 
 /// Convenience functionality for state stores.
-#[cfg_attr(target_family = "wasm", async_trait(?Send))]
-#[cfg_attr(not(target_family = "wasm"), async_trait)]
+#[cfg_attr(all(target_family = "wasm", not(target_os = "wasi")), async_trait(?Send))]
+#[cfg_attr(not(all(target_family = "wasm", not(target_os = "wasi"))), async_trait)]
 pub trait StateStoreExt: StateStore {
     /// Get a specific state event of statically-known type.
     ///
@@ -2092,8 +2092,8 @@ pub trait StateStoreExt: StateStore {
     }
 }
 
-#[cfg_attr(target_family = "wasm", async_trait(?Send))]
-#[cfg_attr(not(target_family = "wasm"), async_trait)]
+#[cfg_attr(all(target_family = "wasm", not(target_os = "wasi")), async_trait(?Send))]
+#[cfg_attr(not(all(target_family = "wasm", not(target_os = "wasi"))), async_trait)]
 impl<T: StateStore + ?Sized> StateStoreExt for T {}
 
 /// A type-erased [`StateStore`].
@@ -2566,13 +2566,17 @@ mod tests {
 
         use assert_matches::assert_matches;
         use futures_util::future::{self, Either};
-        #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+        #[cfg(all(target_family = "wasm", not(target_os = "wasi"), target_os = "unknown"))]
         use gloo_timers::future::sleep;
         use matrix_sdk_common::executor::spawn;
         use matrix_sdk_test::async_test;
         use ruma::room_id;
         use tokio::sync::Mutex;
-        #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+        #[cfg(not(all(
+            target_family = "wasm",
+            not(target_os = "wasi"),
+            target_os = "unknown"
+        )))]
         use tokio::time::sleep;
 
         use crate::{
@@ -2625,14 +2629,18 @@ mod tests {
             duration: Duration,
             f: F,
         ) -> Result<F::Output, Elapsed> {
-            #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+            #[cfg(all(target_family = "wasm", not(target_os = "wasi"), target_os = "unknown"))]
             {
                 match future::select(sleep(duration), f).await {
                     Either::Left(_) => return Err(Elapsed),
                     Either::Right((output, _)) => Ok(output),
                 }
             }
-            #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+            #[cfg(not(all(
+                target_family = "wasm",
+                not(target_os = "wasi"),
+                target_os = "unknown"
+            )))]
             {
                 tokio::time::timeout(duration, f).await.map_err(|_| Elapsed)
             }

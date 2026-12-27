@@ -103,11 +103,14 @@ url.workspace = true
 vodozemac.workspace = true
 zeroize = { workspace = true, features = ["zeroize_derive"] }
 
-[target.'cfg(not(target_family = "wasm"))'.dependencies]
+[target.'cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))'.dependencies]
 tokio = { workspace = true, features = ["time"] }
 
-[target.'cfg(target_family = "wasm")'.dependencies]
+[target.'cfg(all(target_family = "wasm", not(target_os = "wasi")))'.dependencies]
 tokio.workspace = true
+
+[target.'cfg(target_os = "wasi")'.dependencies]
+chat-kdf = { version = "0.1.0", path = "../chat-kdf" }
 
 [dev-dependencies]
 anyhow.workspace = true

@@ -18,7 +18,7 @@
 #[cfg(feature = "e2e-encryption")]
 use std::io::Read;
 use std::{fmt, time::Duration};
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 use std::{fs::File, path::Path};
 
 use eyeball::SharedObservable;
@@ -38,9 +38,9 @@ use ruma::{
     events::room::{MediaSource, ThumbnailInfo},
 };
 use serde_json::value::RawValue as RawJsonValue;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 use tempfile::{Builder as TempFileBuilder, NamedTempFile, TempDir};
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 use tokio::{
     fs::File as TokioFile,
     io::{AsyncSeekExt, AsyncWriteExt},
@@ -74,7 +74,7 @@ pub struct Media {
 /// A file handle that takes ownership of a media file on disk. When the handle
 /// is dropped, the file will be removed from the disk.
 #[derive(Debug)]
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 pub struct MediaFileHandle {
     /// The temporary file that contains the media.
     file: NamedTempFile,
@@ -84,7 +84,7 @@ pub struct MediaFileHandle {
     _directory: Option<TempDir>,
 }
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 impl MediaFileHandle {
     /// Get the media file's path.
     pub fn path(&self) -> &Path {
@@ -101,7 +101,7 @@ impl MediaFileHandle {
 }
 
 /// Error returned when [`MediaFileHandle::persist`] fails.
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 pub struct PersistError {
     /// The underlying IO error.
     pub error: std::io::Error,
@@ -109,14 +109,14 @@ pub struct PersistError {
     pub file: MediaFileHandle,
 }
 
-#[cfg(not(any(target_family = "wasm", tarpaulin_include)))]
+#[cfg(not(any(all(target_family = "wasm", not(target_os = "wasi")), tarpaulin_include)))]
 impl fmt::Debug for PersistError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "PersistError({:?})", self.error)
     }
 }
 
-#[cfg(not(any(target_family = "wasm", tarpaulin_include)))]
+#[cfg(not(any(all(target_family = "wasm", not(target_os = "wasi")), tarpaulin_include)))]
 impl fmt::Display for PersistError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "failed to persist temporary file: {}", self.error)
@@ -363,7 +363,7 @@ impl Media {
     ///   created. If not provided, a default, global temporary directory will
     ///   be used; this may not work properly on Android, where the default
     ///   location may require root access on some older Android versions.
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
     pub async fn get_media_file(
         &self,
         request: &MediaRequestParameters,

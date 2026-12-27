@@ -419,7 +419,7 @@ impl PaginableRoom for Room {
     }
 }
 
-#[cfg(all(not(target_family = "wasm"), test))]
+#[cfg(all(not(all(target_family = "wasm", not(target_os = "wasi"))), test))]
 mod tests {
     use std::sync::{Arc, LazyLock};
 

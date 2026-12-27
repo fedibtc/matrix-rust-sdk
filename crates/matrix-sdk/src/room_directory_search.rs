@@ -209,7 +209,7 @@ impl RoomDirectorySearch {
     }
 }
 
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(all(test, not(all(target_family = "wasm", not(target_os = "wasi")))))]
 mod tests {
     use assert_matches::assert_matches;
     use eyeball_im::VectorDiff;

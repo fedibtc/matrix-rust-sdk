@@ -65,30 +65,30 @@ pub(crate) struct SessionTokensState {
 
 pub(crate) type SessionCallbackError = Box<dyn std::error::Error + Send + Sync>;
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 pub(crate) type SaveSessionCallback =
     dyn Fn(Client) -> Result<(), SessionCallbackError> + Send + Sync;
-#[cfg(target_family = "wasm")]
+#[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
 pub(crate) type SaveSessionCallback = dyn Fn(Client) -> Result<(), SessionCallbackError>;
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 pub(crate) type ReloadSessionCallback =
     dyn Fn(Client) -> Result<SessionTokens, SessionCallbackError> + Send + Sync;
-#[cfg(target_family = "wasm")]
+#[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
 pub(crate) type ReloadSessionCallback =
     dyn Fn(Client) -> Result<SessionTokens, SessionCallbackError>;
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 pub(crate) type ReauthSessionCallbackFut =
     Pin<Box<dyn Future<Output = StdResult<login::v3::Request, SessionCallbackError>> + Send>>;
-#[cfg(target_family = "wasm")]
+#[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
 pub(crate) type ReauthSessionCallbackFut =
     Pin<Box<dyn Future<Output = StdResult<login::v3::Request, SessionCallbackError>>>>;
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 pub(crate) type ReauthSessionCallback =
     dyn Fn(SessionMeta) -> ReauthSessionCallbackFut + Send + Sync;
-#[cfg(target_family = "wasm")]
+#[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
 pub(crate) type ReauthSessionCallback = dyn Fn(SessionMeta) -> ReauthSessionCallbackFut;
 
 /// All the data relative to authentication, and that must be shared between a

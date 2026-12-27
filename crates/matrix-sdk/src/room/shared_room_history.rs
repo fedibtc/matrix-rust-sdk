@@ -309,7 +309,7 @@ pub(crate) async fn maybe_accept_key_bundle(room: &Room, inviter: &UserId) -> Re
     Ok(())
 }
 
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(all(test, not(all(target_family = "wasm", not(target_os = "wasi")))))]
 mod test {
     use matrix_sdk_base::crypto::store::types::RoomKeyBundleInfo;
     use matrix_sdk_test::{

@@ -313,7 +313,7 @@ struct ProfileCapabilities {
     set_avatar_url: bool,
 }
 
-#[cfg(all(not(target_family = "wasm"), test))]
+#[cfg(all(not(all(target_family = "wasm", not(target_os = "wasi"))), test))]
 mod tests {
     use std::time::Duration;
 

@@ -859,7 +859,7 @@ mod tests {
         struct FailingRawX509Signer;
 
         impl RawX509Signer for FailingRawX509Signer {
-            #[cfg(not(target_family = "wasm"))]
+            #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
             fn sign(
                 &self,
                 _message: Vec<u8>,
@@ -868,7 +868,7 @@ mod tests {
                 Box::pin(async { Err(SignatureError::MissingSigningKey) })
             }
 
-            #[cfg(target_family = "wasm")]
+            #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
             fn sign(
                 &self,
                 _message: Vec<u8>,

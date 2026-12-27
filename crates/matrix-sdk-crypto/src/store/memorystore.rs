@@ -192,8 +192,8 @@ impl MemoryStore {
 
 type Result<T> = std::result::Result<T, Infallible>;
 
-#[cfg_attr(target_family = "wasm", async_trait(?Send))]
-#[cfg_attr(not(target_family = "wasm"), async_trait)]
+#[cfg_attr(all(target_family = "wasm", not(target_os = "wasi")), async_trait(?Send))]
+#[cfg_attr(not(all(target_family = "wasm", not(target_os = "wasi"))), async_trait)]
 impl CryptoStore for MemoryStore {
     type Error = Infallible;
 
@@ -1473,8 +1473,8 @@ pub(crate) mod integration_tests {
     }
 
     /// Forwards all methods to the underlying [MemoryStore].
-    #[cfg_attr(target_family = "wasm", async_trait(?Send))]
-    #[cfg_attr(not(target_family = "wasm"), async_trait)]
+    #[cfg_attr(all(target_family = "wasm", not(target_os = "wasi")), async_trait(?Send))]
+    #[cfg_attr(not(all(target_family = "wasm", not(target_os = "wasi"))), async_trait)]
     impl CryptoStore for PersistentMemoryStore {
         type Error = <MemoryStore as CryptoStore>::Error;
 

@@ -481,11 +481,11 @@ impl BackgroundTaskHandle {
     /// non-wasm; on wasm, returns whether the task has been aborted only (due
     /// to lack of better APIs).
     pub fn is_finished(&self) -> bool {
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
         {
             self.abort_handle.is_finished()
         }
-        #[cfg(target_family = "wasm")]
+        #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
         {
             self.abort_handle.is_aborted()
         }
@@ -495,7 +495,7 @@ impl BackgroundTaskHandle {
 /// Capture a backtrace at the current location.
 ///
 /// Returns `None` if backtraces are not enabled or not available.
-#[cfg(not(target_family = "wasm"))]
+#[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
 fn capture_backtrace() -> Option<String> {
     use std::backtrace::{Backtrace, BacktraceStatus};
 
@@ -504,7 +504,7 @@ fn capture_backtrace() -> Option<String> {
 }
 
 /// Capture a backtrace - WASM version (backtraces not typically available).
-#[cfg(target_family = "wasm")]
+#[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
 fn capture_backtrace() -> Option<String> {
     None
 }
@@ -555,7 +555,7 @@ mod tests {
     }
 
     #[async_test]
-    #[cfg(not(target_family = "wasm"))] // Unfortunately, safe unwinding doesn't work on wasm.
+    #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))] // Unfortunately, safe unwinding doesn't work on wasm.
     async fn test_panic_is_captured() {
         let monitor = TaskMonitor::new();
         let mut failures = monitor.subscribe();

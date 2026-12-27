@@ -989,7 +989,7 @@ mod tests {
         );
     }
 
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
     mod proptests {
         use proptest::prelude::*;
 

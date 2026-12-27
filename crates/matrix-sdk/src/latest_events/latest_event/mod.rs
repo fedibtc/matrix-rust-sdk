@@ -363,7 +363,7 @@ impl<T, W> DerefMut for With<T, W> {
 
 pub(super) type IsLatestEventValueNone = bool;
 
-#[cfg(all(not(target_family = "wasm"), test))]
+#[cfg(all(not(all(target_family = "wasm", not(target_os = "wasi"))), test))]
 mod tests_latest_event {
     use std::{ops::Not, time::Duration};
 

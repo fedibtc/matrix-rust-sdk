@@ -420,7 +420,7 @@ impl ThreadEventCache {
     }
 }
 
-#[cfg(all(test, not(target_family = "wasm")))] // This uses the cross-process lock, so needs time support.
+#[cfg(all(test, not(all(target_family = "wasm", not(target_os = "wasi")))))] // This uses the cross-process lock, so needs time support.
 mod timed_tests {
     use std::sync::Arc;
 

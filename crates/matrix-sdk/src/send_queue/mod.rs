@@ -3573,7 +3573,7 @@ fn canonicalize_dependent_requests(
     by_txn.into_values().flat_map(|entries| entries.into_iter().cloned()).collect()
 }
 
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(all(test, not(all(target_family = "wasm", not(target_os = "wasi")))))]
 mod tests {
     use std::{assert_matches, sync::Arc, time::Duration};
 

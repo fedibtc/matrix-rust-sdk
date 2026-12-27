@@ -885,9 +885,9 @@ impl DeviceData {
         event_type: &str,
         content: impl Serialize,
     ) -> OlmResult<(Session, Raw<ToDeviceEncryptedEventContent>, String)> {
-        #[cfg(not(target_family = "wasm"))]
+        #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
         let message_id = ulid::Ulid::generate().to_string();
-        #[cfg(target_family = "wasm")]
+        #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
         let message_id = ruma::TransactionId::new().to_string();
 
         tracing::Span::current().record("message_id", &message_id);
