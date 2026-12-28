@@ -67,7 +67,11 @@ use room_latest_events::{RoomLatestEvents, RoomLatestEventsWriteGuard};
 use ruma::{EventId, OwnedRoomId, OwnedUserId, RoomId};
 use tokio::{
     select,
-    sync::{RwLock, RwLockReadGuard, RwLockWriteGuard, broadcast, mpsc},
+    sync::{
+        RwLock, RwLockReadGuard, RwLockWriteGuard,
+        broadcast::{self, error::RecvError},
+        mpsc,
+    },
 };
 use tracing::{info, warn};
 
@@ -468,6 +472,12 @@ enum LatestEventQueueUpdate {
         room_id: OwnedRoomId,
     },
 
+    /// Updates from the [`EventCache`] have been missed, maybe for this room.
+    MissedEventCache {
+        /// The ID of the room.
+        room_id: OwnedRoomId,
+    },
+
     /// An update from the [`SendQueue`] happened.
     SendQueue {
         /// The ID of the room that has triggered the update.
@@ -584,60 +594,100 @@ async fn listen_to_updates(
 ) -> ControlFlow<()> {
     select! {
         room_event_cache_generic_update = event_cache_generic_updates_subscriber.recv() => {
-            if let Ok(RoomEventCacheGenericUpdate { room_id }) = room_event_cache_generic_update {
-                if registered_rooms.read().await.contains_key(&room_id) {
-                    let _ = latest_event_queue_sender.send(LatestEventQueueUpdate::EventCache {
-                        room_id
-                    });
+            match room_event_cache_generic_update {
+                Ok(RoomEventCacheGenericUpdate { room_id }) => {
+                    if registered_rooms.read().await.contains_key(&room_id) {
+                        let _ = latest_event_queue_sender.send(LatestEventQueueUpdate::EventCache {
+                            room_id
+                        });
+                    }
                 }
-            } else {
-                warn!("`event_cache_generic_updates` channel has been closed");
 
-                return ControlFlow::Break(());
+                Err(RecvError::Lagged(number_of_missed_updates)) => {
+                    warn!(number_of_missed_updates, "Lag when receiving `event_cache_generic_updates`");
+
+                    // Nothing tells for which rooms, so look at all of them.
+                    for room_id in registered_rooms.read().await.keys().cloned() {
+                        let _ = latest_event_queue_sender
+                            .send(LatestEventQueueUpdate::MissedEventCache { room_id });
+                    }
+                }
+
+                Err(RecvError::Closed) => {
+                    warn!("`event_cache_generic_updates` channel has been closed");
+
+                    return ControlFlow::Break(());
+                }
             }
         }
 
         send_queue_generic_update = send_queue_generic_updates_subscriber.recv() => {
-            if let Ok(SendQueueUpdate { room_id, update }) = send_queue_generic_update {
-                if registered_rooms.read().await.contains_key(&room_id) {
-                    let _ = latest_event_queue_sender.send(LatestEventQueueUpdate::SendQueue {
-                        room_id,
-                        update
-                    });
+            match send_queue_generic_update {
+                Ok(SendQueueUpdate { room_id, update }) => {
+                    if registered_rooms.read().await.contains_key(&room_id) {
+                        let _ = latest_event_queue_sender.send(LatestEventQueueUpdate::SendQueue {
+                            room_id,
+                            update
+                        });
+                    }
                 }
-            } else {
-                warn!("`send_queue_generic_updates` channel has been closed");
 
-                return ControlFlow::Break(());
+                Err(RecvError::Lagged(number_of_missed_updates)) => {
+                    // The latest event of a room can stay the local one that a
+                    // missed update was about.
+                    warn!(number_of_missed_updates, "Lag when receiving `send_queue_generic_updates`");
+                }
+
+                Err(RecvError::Closed) => {
+                    warn!("`send_queue_generic_updates` channel has been closed");
+
+                    return ControlFlow::Break(());
+                }
             }
         }
 
         room_info_update = room_info_updates_subscriber.recv() => {
-            if let Ok(RoomInfoNotableUpdate { room_id, reasons }) = room_info_update {
-                // Filter the update reasons we are interested by.
-                if
-                    // Be careful: the `LATEST_EVENT` reason alone must always
-                    // be ignored! Otherwise it can create a loop.
-                    reasons == RoomInfoNotableUpdateReasons::LATEST_EVENT ||
+            match room_info_update {
+                Ok(RoomInfoNotableUpdate { room_id, reasons }) => {
+                    // Filter the update reasons we are interested by.
+                    if
+                        // Be careful: the `LATEST_EVENT` reason alone must always
+                        // be ignored! Otherwise it can create a loop.
+                        reasons == RoomInfoNotableUpdateReasons::LATEST_EVENT ||
 
-                    // We are interested by `MEMBERSHIP` so that it captures
-                    // when the user is invited, is joining, is knocking, or is
-                    // leaving a room.
-                    !reasons.contains(RoomInfoNotableUpdateReasons::MEMBERSHIP)
-                {
-                    return ControlFlow::Continue(())
+                        // We are interested by `MEMBERSHIP` so that it captures
+                        // when the user is invited, is joining, is knocking, or is
+                        // leaving a room.
+                        !reasons.contains(RoomInfoNotableUpdateReasons::MEMBERSHIP)
+                    {
+                        return ControlFlow::Continue(())
+                    }
+
+                    if registered_rooms.read().await.contains_key(&room_id) {
+                        let _ = latest_event_queue_sender.send(LatestEventQueueUpdate::RoomInfo {
+                            room_id,
+                            reasons,
+                        });
+                    }
                 }
 
-                if registered_rooms.read().await.contains_key(&room_id) {
-                    let _ = latest_event_queue_sender.send(LatestEventQueueUpdate::RoomInfo {
-                        room_id,
-                        reasons,
-                    });
-                }
-            } else {
-                warn!("`room_info_updates` channel has been closed");
+                Err(RecvError::Lagged(number_of_missed_updates)) => {
+                    warn!(number_of_missed_updates, "Lag when receiving `room_info_updates`");
 
-                return ControlFlow::Break(());
+                    // Nothing tells for which rooms, so look at all of them.
+                    for room_id in registered_rooms.read().await.keys().cloned() {
+                        let _ = latest_event_queue_sender.send(LatestEventQueueUpdate::RoomInfo {
+                            room_id,
+                            reasons: RoomInfoNotableUpdateReasons::MEMBERSHIP,
+                        });
+                    }
+                }
+
+                Err(RecvError::Closed) => {
+                    warn!("`room_info_updates` channel has been closed");
+
+                    return ControlFlow::Break(());
+                }
             }
         }
     }
@@ -720,6 +770,16 @@ async fn compute_latest_events(
                 room_latest_events.update_with_event_cache().await;
             }
 
+            LatestEventQueueUpdate::MissedEventCache { room_id } => {
+                let ControlFlow::Break(mut room_latest_events) =
+                    room_latest_events_write_guard(registered_rooms, room_id).await
+                else {
+                    continue;
+                };
+
+                room_latest_events.update_after_missed_event_cache_updates().await;
+            }
+
             LatestEventQueueUpdate::SendQueue { room_id, update } => {
                 let ControlFlow::Break(mut room_latest_events) =
                     room_latest_events_write_guard(registered_rooms, room_id).await
@@ -793,7 +853,8 @@ mod tests {
     use super::{
         LatestEventValue, RegisteredRooms, RemoteLatestEventValue, RoomEventCacheGenericUpdate,
         RoomInfoNotableUpdate, RoomInfoNotableUpdateReasons, RoomLatestEvents, RoomSendQueueUpdate,
-        RwLock, SendQueueUpdate, WeakRoom, With, broadcast, listen_to_updates, mpsc,
+        RwLock, SendQueueUpdate, WeakRoom, With, broadcast, compute_latest_events,
+        listen_to_updates, mpsc,
     };
     use crate::{
         latest_events::{LatestEventQueueUpdate, local_room_message},
@@ -1177,6 +1238,190 @@ mod tests {
             // A latest event computation has been triggered!
             assert!(latest_event_queue_receiver.is_empty().not());
         }
+    }
+
+    #[async_test]
+    async fn test_inputs_task_continues_after_missed_updates() {
+        let room_id = owned_room_id!("!r0");
+
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let weak_room = WeakRoom::new(client.downgrade(), room_id.clone());
+        let event_cache = client.event_cache().unwrap();
+
+        let registered_rooms = RwLock::new(HashMap::from([(
+            room_id.clone(),
+            With::inner(RoomLatestEvents::new(weak_room, event_cache)),
+        )]));
+
+        let (room_event_cache_generic_update_sender, mut room_event_cache_generic_update_receiver) =
+            broadcast::channel(1);
+        let (send_queue_generic_update_sender, mut send_queue_generic_update_receiver) =
+            broadcast::channel(1);
+        let (room_info_update_sender, mut room_info_update_receiver) = broadcast::channel(1);
+        let (latest_event_queue_sender, mut latest_event_queue_receiver) =
+            mpsc::unbounded_channel();
+
+        // Each channel holds one update, so the first of the two is missed. The
+        // missed one is for our room, the other isn't.
+        for channel in 0..3 {
+            for room_id in [room_id.clone(), owned_room_id!("!r1")] {
+                match channel {
+                    0 => {
+                        room_event_cache_generic_update_sender
+                            .send(RoomEventCacheGenericUpdate { room_id })
+                            .unwrap();
+                    }
+                    1 => {
+                        send_queue_generic_update_sender
+                            .send(SendQueueUpdate {
+                                room_id,
+                                update: RoomSendQueueUpdate::SentEvent {
+                                    transaction_id: OwnedTransactionId::from("txnid0"),
+                                    event_id: owned_event_id!("$ev0"),
+                                },
+                            })
+                            .unwrap();
+                    }
+                    _ => {
+                        room_info_update_sender
+                            .send(RoomInfoNotableUpdate {
+                                room_id,
+                                reasons: RoomInfoNotableUpdateReasons::MEMBERSHIP,
+                            })
+                            .unwrap();
+                    }
+                }
+            }
+
+            // The lag, then the update for the other room.
+            for _ in 0..2 {
+                assert!(
+                    listen_to_updates(
+                        &registered_rooms,
+                        &mut room_event_cache_generic_update_receiver,
+                        &mut send_queue_generic_update_receiver,
+                        &mut room_info_update_receiver,
+                        &latest_event_queue_sender,
+                    )
+                    .await
+                    .is_continue()
+                );
+            }
+
+            match channel {
+                0 => assert_matches!(
+                    latest_event_queue_receiver.try_recv(),
+                    Ok(LatestEventQueueUpdate::MissedEventCache { room_id: missed }) if missed == room_id
+                ),
+                1 => {}
+                _ => assert_matches!(
+                    latest_event_queue_receiver.try_recv(),
+                    Ok(LatestEventQueueUpdate::RoomInfo { room_id: missed, .. }) if missed == room_id
+                ),
+            }
+            assert!(latest_event_queue_receiver.is_empty());
+        }
+    }
+
+    /// After missed updates, a room whose latest event isn't the newest one of
+    /// its events gets it, and the others keep theirs.
+    #[async_test]
+    async fn test_latest_events_after_missed_updates() {
+        let behind = room_id!("!behind");
+        let without_events = room_id!("!without_events");
+        let invite = room_id!("!invite");
+        let f = EventFactory::new().sender(user_id!("@bob:example.org"));
+
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+
+        client
+            .event_cache_store()
+            .lock()
+            .await
+            .unwrap()
+            .as_clean()
+            .unwrap()
+            .handle_linked_chunk_updates(
+                LinkedChunkId::Room(behind),
+                vec![
+                    Update::NewItemsChunk {
+                        previous: None,
+                        new: ChunkIdentifier::new(0),
+                        next: None,
+                    },
+                    Update::PushItems {
+                        at: Position::new(ChunkIdentifier::new(0), 0),
+                        items: vec![
+                            f.text_msg("old").room(behind).event_id(event_id!("$old")).into_event(),
+                            f.text_msg("new").room(behind).event_id(event_id!("$new")).into_event(),
+                        ],
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+
+        let invited_at = MilliSecondsSinceUnixEpoch(42_u32.into());
+        for (room_id, state, latest_event) in [
+            (
+                behind,
+                RoomState::Joined,
+                LatestEventValue::Remote(
+                    f.text_msg("old").room(behind).event_id(event_id!("$old")).into_event(),
+                ),
+            ),
+            (
+                without_events,
+                RoomState::Joined,
+                LatestEventValue::Remote(
+                    f.text_msg("kept")
+                        .room(without_events)
+                        .event_id(event_id!("$kept"))
+                        .into_event(),
+                ),
+            ),
+            (
+                invite,
+                RoomState::Invited,
+                LatestEventValue::RemoteInvite {
+                    event_id: None,
+                    timestamp: invited_at,
+                    inviter: None,
+                },
+            ),
+        ] {
+            client
+                .base_client()
+                .get_or_create_room(room_id, state)
+                .update_and_save_room_info(|mut info| {
+                    info.set_latest_event(latest_event);
+                    (info, RoomInfoNotableUpdateReasons::LATEST_EVENT)
+                })
+                .await
+                .unwrap();
+        }
+
+        let latest_events = client.latest_events().await.unwrap();
+        let mut updates = Vec::new();
+        for room_id in [behind, without_events, invite] {
+            assert!(latest_events.listen_to_room(room_id).await.unwrap());
+            updates.push(LatestEventQueueUpdate::MissedEventCache { room_id: room_id.to_owned() });
+            updates.push(LatestEventQueueUpdate::RoomInfo {
+                room_id: room_id.to_owned(),
+                reasons: RoomInfoNotableUpdateReasons::MEMBERSHIP,
+            });
+        }
+        compute_latest_events(&latest_events.state.registered_rooms, &updates).await;
+
+        let latest_event = |room_id| client.get_room(room_id).unwrap().latest_event();
+        assert_eq!(latest_event(behind).event_id().as_deref(), Some(event_id!("$new")));
+        assert_eq!(latest_event(without_events).event_id().as_deref(), Some(event_id!("$kept")));
+        assert_matches!(
+            latest_event(invite),
+            LatestEventValue::RemoteInvite { timestamp, .. } if timestamp == invited_at
+        );
     }
 
     #[async_test]
