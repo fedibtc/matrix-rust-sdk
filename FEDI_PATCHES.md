@@ -325,13 +325,13 @@ The commit that adds this entry
 - **Change:** adds `SendHandle::abort_unless_being_sent`, which says whether the event was removed, is being sent, or isn't in the queue any more.
 - **Drop when:** upstream can abort only what isn't being sent. It doesn't yet.
 
-### Fedi's group tips don't count as unread
+### Fedi's group tips and chat app updates don't count as unread
 
-`c1091987f`
+`c1091987f`, and the commit that adds this line
 
-- **Why:** when someone tips a message in a group, Fedi sends a marker event of type `xyz.fedi.tip`, which doesn't count as unread. A device that can't decrypt the marker, for example because it joined later, sees an encrypted event, which does count.
-- **Change:** events with an `xyz.fedi.tip` relation never count as unread. The relation is not encrypted.
-- **Drop when:** Fedi stops sending these markers, or upstream lets an app choose which events count.
+- **Why:** when someone tips a message in a group, Fedi sends a marker event of type `xyz.fedi.tip`, which doesn't count as unread. A device that can't decrypt the marker, for example because it joined later, sees an encrypted event, which does count. The same goes for the updates of an app in a chat, such as the moves of a game, of type `xyz.fedi.chatapp.update`.
+- **Change:** events with an `xyz.fedi.tip` or `xyz.fedi.chatapp.update` relation never count as unread. The relation is not encrypted.
+- **Drop when:** Fedi stops sending these events, or upstream lets an app choose which events count.
 
 ### Message retention
 

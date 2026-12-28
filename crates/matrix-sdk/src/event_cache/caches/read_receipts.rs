@@ -691,10 +691,12 @@ pub(crate) async fn compute_unread_counts<T>(
     debug!(?read_receipts, "no better receipt");
 }
 
-/// Is the event worth marking a timeline as unread?
-/// The relation of Fedi's group tip markers to the tipped message.
-const FEDI_GROUP_TIP_REL_TYPE: &str = "xyz.fedi.tip";
+/// The relations of Fedi's events that people don't read as messages: from a
+/// group tip marker to the tipped message, and from an update of an app in a
+/// chat to the app's message.
+const FEDI_SILENT_REL_TYPES: [&str; 2] = ["xyz.fedi.tip", "xyz.fedi.chatapp.update"];
 
+/// Is the event worth marking a timeline as unread?
 fn marks_as_unread(event: &Raw<AnySyncTimelineEvent>, user_id: &UserId) -> bool {
     // Parse the sender from the raw event.
     if event.get_field::<OwnedUserId>("sender").ok().flatten().as_deref() == Some(user_id) {
@@ -732,11 +734,11 @@ fn marks_as_unread(event: &Raw<AnySyncTimelineEvent>, user_id: &UserId) -> bool 
             tracing::trace!("not interesting because edited");
             return false;
         }
-        // Filter out Fedi's group tip markers. A device decrypts a marker to
-        // a type that does not count already; one that cannot decrypt it is
-        // left with `m.room.encrypted`, whose relation stays in the clear.
-        Some((rel_type, _)) if rel_type.as_str() == FEDI_GROUP_TIP_REL_TYPE => {
-            tracing::trace!("not interesting because a group tip marker");
+        // Filter out Fedi's silent events. A device decrypts one to a type
+        // that does not count already; one that cannot decrypt it is left
+        // with `m.room.encrypted`, whose relation stays in the clear.
+        Some((rel_type, _)) if FEDI_SILENT_REL_TYPES.contains(&rel_type.as_str()) => {
+            tracing::trace!("not interesting because of its Fedi relation");
             return false;
         }
         _ => {}
@@ -914,7 +916,7 @@ mod tests {
     }
 
     #[test]
-    fn test_encrypted_group_tip_does_not_mark_as_unread() {
+    fn test_encrypted_fedi_silent_event_does_not_mark_as_unread() {
         let user_id = user_id!("@alice:example.org");
         let encrypted = |relates_to: Option<serde_json::Value>| {
             let mut content = serde_json::json!({
@@ -940,12 +942,14 @@ mod tests {
             .unwrap()
         };
 
-        // A marker this device cannot decrypt does not count...
-        let tip = encrypted(Some(serde_json::json!({
-            "rel_type": "xyz.fedi.tip",
-            "event_id": "$tipped",
-        })));
-        assert!(marks_as_unread(&tip, user_id).not());
+        // A silent event this device cannot decrypt does not count...
+        for rel_type in ["xyz.fedi.tip", "xyz.fedi.chatapp.update"] {
+            let silent = encrypted(Some(serde_json::json!({
+                "rel_type": rel_type,
+                "event_id": "$message",
+            })));
+            assert!(marks_as_unread(&silent, user_id).not(), "{rel_type}");
+        }
 
         // ... while other encrypted events still do, related or not.
         assert!(marks_as_unread(&encrypted(None), user_id));
