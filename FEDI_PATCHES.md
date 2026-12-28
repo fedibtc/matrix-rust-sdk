@@ -279,6 +279,14 @@ The commit that adds this entry
 - **Change:** the pinned events keep their pending store updates, and a thread drops them only after replacing an event.
 - **Drop when:** upstream fixes it. It hasn't yet, as of `760b18645` (26 December 2026).
 
+### Blocking a user keeps the stored events
+
+The commit that adds this entry
+
+- **Why:** when the list of ignored users changed, all the stored events of all the rooms were deleted, and loaded again from the server. The events that the server has deleted since, as its retention policy does with old messages, were lost.
+- **Change:** nothing is deleted. The events of ignored users stay in the store, and are hidden where they are read: the timeline, replies and thread summaries that quote them, the latest event and the unread counts. State events are never hidden. `Client::is_from_ignored_user` tells an app that reads the event cache directly which events to hide. When a user isn't ignored anymore, the events are shown again. Those that the server held back in the meantime are not requested.
+- **Drop when:** upstream keeps the stored events when the list changes.
+
 ### Outdated pagination overwrites the status
 
 `cd73ecace`

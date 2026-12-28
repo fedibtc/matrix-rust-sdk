@@ -134,6 +134,7 @@ async fn test_ignored_unignored() {
     let (room_event_cache, _drop_handles) =
         client.event_cache().unwrap().room(room_id).await.unwrap();
     let (events, mut room_stream) = room_event_cache.subscribe().await.unwrap();
+    let mut generic_stream = client.event_cache().unwrap().subscribe_to_room_generic_updates();
 
     // Then at first it contains the two initial events.
     assert_eq!(events.len(), 2);
@@ -159,14 +160,19 @@ async fn test_ignored_unignored() {
         })
         .await;
 
-    // We do receive a clear.
+    // We do receive all the events again, so that the observers can hide the
+    // ones of `dexter`: none is removed.
     {
         assert_let_timeout!(
             Ok(RoomEventCacheUpdate::UpdateTimelineEvents(TimelineVectorDiffs { diffs, .. })) =
                 room_stream.recv()
         );
-        assert_eq!(diffs.len(), 1);
+        assert_eq!(diffs.len(), 2);
         assert_let!(VectorDiff::Clear = &diffs[0]);
+        assert_let!(VectorDiff::Append { values: events } = &diffs[1]);
+        assert_eq!(events.len(), 2);
+        assert_event_matches_msg(&events[0], "hey there");
+        assert_event_matches_msg(&events[1], "hoy!");
     }
 
     // We do receive the new event.
@@ -182,16 +188,76 @@ async fn test_ignored_unignored() {
         assert_event_matches_msg(&events[0], "i don't like this dexter");
     }
 
-    // The other room has been cleared too.
+    // Nothing changed in the caches, except for the new event.
+    assert_let_timeout!(Ok(update) = generic_stream.recv());
+    assert_eq!(update.room_id, room_id);
+    assert!(generic_stream.is_empty());
+
+    // The other room still has its event too.
     {
         let (room_event_cache, _drop_handles) =
             client.event_cache().unwrap().room(other_room_id).await.unwrap();
         let events = room_event_cache.events().await.unwrap();
-        assert!(events.is_empty());
+        assert_eq!(events.len(), 1);
+        assert_event_matches_msg(&events[0], "demat!");
     }
 
     // That's all, folks!
     assert!(room_stream.is_empty());
+}
+
+/// The messages of an ignored user don't count as unread, even if they were
+/// received before.
+#[async_test]
+async fn test_ignored_user_does_not_count_as_unread() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+
+    let room_id = room_id!("!omelette:fromage.fr");
+    let dexter = user_id!("@dexter:lab.org");
+    let ivan = user_id!("@ivan:lab.ch");
+    let f = EventFactory::new();
+
+    // The unread messages of another room can't be counted.
+    let broken_room_id = room_id!("!galette:saucisse.bzh");
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(broken_room_id)
+                .add_timeline_event(f.text_msg("demat!").sender(ivan)),
+        )
+        .await;
+    client.event_cache().unwrap().forget_room(broken_room_id).await.unwrap();
+    assert!(client.event_cache().unwrap().room(broken_room_id).await.is_err());
+
+    let room = server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id).add_timeline_bulk(vec![
+                f.text_msg("hey there").sender(dexter).into_raw_sync(),
+                f.text_msg("hoy!").sender(ivan).into_raw_sync(),
+                f.text_msg("again").sender(dexter).into_raw_sync(),
+            ]),
+        )
+        .await;
+
+    assert_eq!(room.read_receipts().num_unread, 3);
+
+    let (room_event_cache, _drop_handles) =
+        client.event_cache().unwrap().room(room_id).await.unwrap();
+    let (_events, mut room_stream) = room_event_cache.subscribe().await.unwrap();
+
+    server
+        .mock_sync()
+        .ok_and_run(&client, |sync_builder| {
+            sync_builder.add_global_account_data(f.ignored_user_list([dexter.to_owned()]));
+        })
+        .await;
+
+    assert_let_timeout!(Ok(RoomEventCacheUpdate::UpdateTimelineEvents(..)) = room_stream.recv());
+    // The counts are updated after that.
+    sleep(Duration::from_millis(200)).await;
+    assert_eq!(room.read_receipts().num_unread, 1);
 }
 
 /// Small helper for backpagination tests, to wait for things to stabilize.

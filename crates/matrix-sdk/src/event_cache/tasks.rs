@@ -31,7 +31,9 @@ use tokio::{
         mpsc,
     },
 };
-use tracing::{Instrument as _, Span, debug, error, info, info_span, instrument, trace, warn};
+#[cfg(feature = "experimental-search")]
+use tracing::error;
+use tracing::{Instrument as _, Span, debug, info, info_span, instrument, trace, warn};
 
 use super::{
     AutoShrinkMessage, Caches, CachesByRoom, EventCacheInner, RoomEventCacheLinkedChunkUpdate,
@@ -41,8 +43,10 @@ use crate::{
     send_queue::{LocalEchoContent, RoomSendQueueUpdate, SendQueueUpdate},
 };
 
-/// Listen to _ignore user list update changes_ to clear the rooms when a user
-/// is ignored or unignored.
+/// Listen to _ignore user list update changes_ to hide the events of a user who
+/// is ignored, and to show them again when they aren't anymore.
+///
+/// The events stay in the store: the homeserver may have deleted them since.
 #[instrument(skip_all)]
 pub(super) async fn ignore_user_list_update_task(
     inner: Arc<EventCacheInner>,
@@ -55,9 +59,7 @@ pub(super) async fn ignore_user_list_update_task(
         while ignore_user_list_stream.next().await.is_some() {
             info!("Received an ignore user list change");
 
-            if let Err(err) = inner.clear_all_rooms().await {
-                error!("when clearing room storage after ignore user list change: {err}");
-            }
+            inner.handle_ignored_users_change().await;
         }
 
         info!("Ignore user list stream has closed");

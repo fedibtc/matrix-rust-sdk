@@ -132,7 +132,9 @@ use super::{
     },
     event_linked_chunk::EventLinkedChunk,
 };
-use crate::event_cache::caches::pagination::BackPaginationOutcome;
+use crate::{
+    Client, client::is_from_ignored_user, event_cache::caches::pagination::BackPaginationOutcome,
+};
 
 /// Number of paginations allowed per read-receipt request: the safety net for a
 /// receipt target that never surfaces.
@@ -301,6 +303,9 @@ pub trait EventFilter {
     /// Decide whether an event is a candidate for a read receipt.
     fn filter(&self, event: &TimelineEvent) -> bool;
 
+    /// The ignored users: their events don't count as unread.
+    fn ignored_users(&self) -> &[OwnedUserId];
+
     /// Check whether a given [`ReceiptThread`] is valid, i.e. matches our
     /// expectation of possible `ReceiptThread` for `Self`.
     fn receipt_thread_matches(&self, receipt_thread: &ReceiptThread) -> bool;
@@ -323,18 +328,22 @@ pub struct RoomReadReceiptEventFilter<'cache> {
 
     /// The state store to access stored receipt events.
     state_store: &'cache DynStateStore,
+
+    /// The users ignored by the current user.
+    ignored_users: Vec<OwnedUserId>,
 }
 
 impl<'cache> RoomReadReceiptEventFilter<'cache> {
     /// Construct a new [`ReadReceiptsForRoom`].
     pub fn new(
         room_event_cache_state: &'cache super::room::RoomEventCacheState,
-        state_store: &'cache DynStateStore,
+        client: &'cache Client,
     ) -> Self {
         Self {
             room_id: &room_event_cache_state.room_id,
             with_threading_support: room_event_cache_state.enabled_thread_support,
-            state_store,
+            state_store: client.state_store(),
+            ignored_users: client.base_client().ignored_users(),
         }
     }
 }
@@ -349,6 +358,10 @@ impl<'cache> EventFilter for RoomReadReceiptEventFilter<'cache> {
         // contains all events, including in-thread events. We need to filter
         // them!
         (self.with_threading_support && extract_thread_root(event.raw()).is_some()).not()
+    }
+
+    fn ignored_users(&self) -> &[OwnedUserId] {
+        &self.ignored_users
     }
 
     fn receipt_thread_matches(&self, receipt_thread: &ReceiptThread) -> bool {
@@ -389,18 +402,20 @@ pub struct ThreadReadReceiptEventFilter<'cache> {
     room_id: &'cache RoomId,
     thread_id: &'cache EventId,
     state_store: &'cache DynStateStore,
+    ignored_users: Vec<OwnedUserId>,
 }
 
 impl<'cache> ThreadReadReceiptEventFilter<'cache> {
     /// Construct a new [`ReadReceiptsForThread`].
     pub fn new(
         thread_event_cache_state: &'cache super::thread::ThreadEventCacheState,
-        state_store: &'cache DynStateStore,
+        client: &'cache Client,
     ) -> Self {
         Self {
             room_id: &thread_event_cache_state.room_id,
             thread_id: &thread_event_cache_state.thread_id,
-            state_store,
+            state_store: client.state_store(),
+            ignored_users: client.base_client().ignored_users(),
         }
     }
 }
@@ -415,6 +430,10 @@ impl<'cache> EventFilter for ThreadReadReceiptEventFilter<'cache> {
         // cache contains all in-thread events for this particular thread. No
         // need to filter them.
         true
+    }
+
+    fn ignored_users(&self) -> &[OwnedUserId] {
+        &self.ignored_users
     }
 
     fn receipt_thread_matches(&self, receipt_thread: &ReceiptThread) -> bool {
@@ -609,6 +628,12 @@ pub(crate) async fn compute_unread_counts<T>(
         try_find_stored_receipts(user_id, event_filter, read_receipts).await;
     }
 
+    // An event of an ignored user can still have the user's receipt.
+    let counts = |event: &TimelineEvent| {
+        event_filter.filter(event)
+            && !is_from_ignored_user(event.raw(), event_filter.ignored_users())
+    };
+
     let better_receipt = select_best_receipt(
         user_id,
         linked_chunk,
@@ -633,9 +658,9 @@ pub(crate) async fn compute_unread_counts<T>(
         read_receipts.find_and_process_events(
             &event_id,
             user_id,
-            linked_chunk
-                .events()
-                .filter_map(|(_pos, event)| event_filter.filter(event).then_some(event)),
+            linked_chunk.events().filter_map(|(_pos, event)| {
+                (counts(event) || event.event_id() == Some(&event_id)).then_some(event)
+            }),
         );
 
         debug!(?read_receipts, "after finding a better receipt");
@@ -659,10 +684,7 @@ pub(crate) async fn compute_unread_counts<T>(
     // events. Reset the number of unreads, and recount them all.
     read_receipts.reset();
 
-    for event in linked_chunk
-        .events()
-        .filter_map(|(_pos, event)| event_filter.filter(event).then_some(event))
-    {
+    for event in linked_chunk.events().filter_map(|(_pos, event)| counts(event).then_some(event)) {
         read_receipts.process_event(event, user_id);
     }
 
@@ -1231,6 +1253,7 @@ mod tests {
             room_id,
             with_threading_support: true,
             state_store: &state_store,
+            ignored_users: vec![],
         };
 
         // Threaded messages from myself or other users shouldn't change the
@@ -1290,6 +1313,7 @@ mod tests {
             room_id,
             with_threading_support: false,
             state_store: &state_store,
+            ignored_users: vec![],
         };
 
         // When there are no pending receipts,
@@ -1340,6 +1364,7 @@ mod tests {
             room_id,
             with_threading_support: false,
             state_store: &state_store,
+            ignored_users: vec![],
         };
 
         // Then there's a new best receipt, which is the implicit one.
@@ -1384,6 +1409,7 @@ mod tests {
             room_id,
             with_threading_support: false,
             state_store: &state_store,
+            ignored_users: vec![],
         };
 
         // Then the best receipt is still $2.
@@ -1433,6 +1459,7 @@ mod tests {
             room_id,
             with_threading_support: false,
             state_store: &state_store,
+            ignored_users: vec![],
         };
 
         // Then there's a new best receipt, which is the explicit one from the
@@ -1483,6 +1510,7 @@ mod tests {
             room_id,
             with_threading_support: false,
             state_store: &state_store,
+            ignored_users: vec![],
         };
 
         // Then there's no new best receipts.
@@ -1531,6 +1559,7 @@ mod tests {
             room_id,
             with_threading_support: false,
             state_store: &state_store,
+            ignored_users: vec![],
         };
 
         // Then there's a new best receipt, which is the matched pending
@@ -1586,6 +1615,7 @@ mod tests {
             room_id,
             with_threading_support: false,
             state_store: &state_store,
+            ignored_users: vec![],
         };
 
         // Then there's a new best receipt, which is the most advanced in the

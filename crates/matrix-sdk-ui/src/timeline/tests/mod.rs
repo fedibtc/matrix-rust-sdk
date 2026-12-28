@@ -40,7 +40,7 @@ use ruma::{
     EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedRoomId, OwnedTransactionId,
     OwnedUserId, RoomId, TransactionId, UInt, UserId,
     events::{
-        AnyMessageLikeEventContent, AnyTimelineEvent,
+        AnyMessageLikeEventContent, AnySyncTimelineEvent, AnyTimelineEvent,
         reaction::ReactionEventContent,
         receipt::{Receipt, ReceiptThread, ReceiptType},
         relation::{Annotation, RelationType},
@@ -288,6 +288,9 @@ struct TestRoomDataProvider {
     /// Extra content sent alongside each event in [`Self::sent_events`].
     pub sent_extra_content: Arc<RwLock<Vec<Option<ExtraContent>>>>,
 
+    /// The users ignored by the current user.
+    ignored_users: Vec<OwnedUserId>,
+
     /// Events redacted with that room data providier.
     pub redacted: Arc<RwLock<Vec<OwnedEventId>>>,
 }
@@ -347,6 +350,13 @@ impl RoomDataProvider for TestRoomDataProvider {
 
     fn room_version_rules(&self) -> RoomVersionRules {
         RoomVersionRules::V10
+    }
+
+    fn is_from_ignored_user(&self, event: &Raw<AnySyncTimelineEvent>) -> bool {
+        event
+            .get_field::<OwnedUserId>("sender")
+            .unwrap()
+            .is_some_and(|sender| self.ignored_users.contains(&sender))
     }
 
     async fn crypto_context_info(&self) -> CryptoContextInfo {

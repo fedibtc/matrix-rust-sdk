@@ -170,7 +170,14 @@ impl TimelineItemContent {
     /// Create a raw [`TimelineItemContent`] for a given [`TimelineEvent`],
     /// without providing extra information (about thread root, replied-to
     /// information, and so on).
+    ///
+    /// Returns `None` if the event must be hidden, see
+    /// [`Client::is_from_ignored_user`](matrix_sdk::Client::is_from_ignored_user).
     pub async fn from_event(room: &Room, timeline_event: TimelineEvent) -> Option<Self> {
+        if room.client().is_from_ignored_user(timeline_event.raw()) {
+            return None;
+        }
+
         let (utd_info, raw_event) = match timeline_event.kind {
             TimelineEventKind::UnableToDecrypt { utd_info, event } => (Some(utd_info), event),
             _ => (None, timeline_event.into_raw()),
