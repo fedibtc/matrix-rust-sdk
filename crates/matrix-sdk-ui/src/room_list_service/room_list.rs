@@ -31,7 +31,7 @@ use tokio::{
     select,
     sync::broadcast::{self, error::RecvError},
 };
-use tracing::{error, trace};
+use tracing::{error, trace, warn};
 
 use super::{
     Error, State,
@@ -263,7 +263,20 @@ fn merge_stream_and_receiver(
                         }
 
                         Err(RecvError::Lagged(n)) => {
-                            error!(number_of_missed_updates = n, "Lag when receiving room info notable update");
+                            warn!(number_of_missed_updates = n, "Lag when receiving room info notable update");
+
+                            // Nothing tells which rooms have changed, so
+                            // refresh all of them.
+                            yield current_values
+                                .iter()
+                                .cloned()
+                                .enumerate()
+                                .map(|(index, mut room)| {
+                                    room.refresh_cached_data();
+
+                                    VectorDiff::Set { index, value: room }
+                                })
+                                .collect();
                         }
                     }
                 }
@@ -461,5 +474,80 @@ impl Deref for RoomListItem {
 
     fn deref(&self) -> &Self::Target {
         &self.inner
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use futures_util::pin_mut;
+    use matrix_sdk::{
+        latest_events::{LatestEventValue, RemoteLatestEventValue},
+        test_utils::mocks::MatrixMockServer,
+    };
+    use matrix_sdk_test::async_test;
+    use ruma::{
+        MilliSecondsSinceUnixEpoch, events::room::message::RoomMessageEventContent, room_id,
+        serde::Raw, uint,
+    };
+    use serde_json::json;
+
+    use super::{super::filters::new_rooms, *};
+
+    #[async_test]
+    async fn test_rooms_are_refreshed_after_missed_updates() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let [room_a, room_b] =
+            new_rooms([room_id!("!a:b.c"), room_id!("!d:e.f")], &client, &server).await;
+
+        // The channel holds one update, so the one for the first room is
+        // missed.
+        let (sender, receiver) = broadcast::channel(1);
+        let stream = merge_stream_and_receiver(
+            Vector::from_iter([room_a.clone(), room_b.clone()]),
+            stream::pending(),
+            receiver,
+        );
+        pin_mut!(stream);
+
+        room_a
+            .update_room_info(|mut info| {
+                info.set_latest_event(LatestEventValue::Remote(
+                    RemoteLatestEventValue::from_plaintext(
+                        Raw::from_json_string(
+                            json!({
+                                "content": RoomMessageEventContent::text_plain("raclette"),
+                                "type": "m.room.message",
+                                "event_id": "$ev0",
+                                "room_id": "!a:b.c",
+                                "origin_server_ts": 42,
+                                "sender": "@mnt_io:matrix.org",
+                            })
+                            .to_string(),
+                        )
+                        .unwrap(),
+                    ),
+                ));
+                (info, RoomInfoNotableUpdateReasons::LATEST_EVENT)
+            })
+            .await;
+
+        for room in [&room_a, &room_b] {
+            sender
+                .send(RoomInfoNotableUpdate {
+                    room_id: room.room_id().to_owned(),
+                    reasons: RoomInfoNotableUpdateReasons::LATEST_EVENT,
+                })
+                .unwrap();
+        }
+
+        let diffs = stream.next().await.unwrap();
+        assert_eq!(diffs.len(), 2);
+
+        let VectorDiff::Set { index: 0, value: room } = &diffs[0] else {
+            panic!("the first room must be refreshed");
+        };
+        assert_eq!(room.room_id(), room_a.room_id());
+        assert_eq!(room.cached_latest_event_timestamp, Some(MilliSecondsSinceUnixEpoch(uint!(42))));
     }
 }
