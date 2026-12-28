@@ -83,7 +83,7 @@ pub struct ThreadEventCacheState {
     room_version_rules: RoomVersionRules,
 
     /// The linked chunk for this thread.
-    pub(super) thread_linked_chunk: EventLinkedChunk,
+    pub(in super::super::super) thread_linked_chunk: EventLinkedChunk,
 
     /// The information related to this thread, [`ThreadInfo`].
     pub thread_info: SharedObservable<ThreadInfo, AsyncLock>,
@@ -521,7 +521,7 @@ impl<'a> StateLockWriteGuard<'a, ThreadEventCacheState> {
         let mut read_receipts = prev_read_receipts.clone();
 
         let client = room.client();
-        let event_filter = ThreadReadReceiptEventFilter::new(&self.state, client.state_store());
+        let event_filter = ThreadReadReceiptEventFilter::new(&self.state, &client);
 
         compute_unread_counts(
             &self.state.own_user_id,

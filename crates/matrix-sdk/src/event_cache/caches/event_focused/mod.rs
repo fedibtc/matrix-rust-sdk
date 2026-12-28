@@ -123,6 +123,11 @@ pub struct EventFocusedCacheState {
 }
 
 impl EventFocusedCacheState {
+    /// Return a read-only reference to the underlying linked chunk.
+    pub fn linked_chunk(&self) -> &EventLinkedChunk {
+        &self.chunk
+    }
+
     /// Initialize the cache from a focused event.
     ///
     /// This uses `/context` to fetch the event with surrounding context.

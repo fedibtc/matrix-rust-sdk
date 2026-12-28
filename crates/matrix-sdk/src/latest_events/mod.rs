@@ -64,7 +64,7 @@ pub use latest_event::{LatestEventValue, LocalLatestEventValue, RemoteLatestEven
 use matrix_sdk_base::{RoomInfoNotableUpdate, RoomInfoNotableUpdateReasons, timer};
 use matrix_sdk_common::executor::{AbortOnDrop, JoinHandleExt as _, spawn};
 use room_latest_events::{RoomLatestEvents, RoomLatestEventsWriteGuard};
-use ruma::{EventId, OwnedRoomId, RoomId};
+use ruma::{EventId, OwnedRoomId, OwnedUserId, RoomId};
 use tokio::{
     select,
     sync::{RwLock, RwLockReadGuard, RwLockWriteGuard, broadcast, mpsc},
@@ -92,6 +92,9 @@ struct LatestEventsState {
 
     /// The task handle of the [`listen_to_updates_task`].
     _listen_task_handle: AbortOnDrop<()>,
+
+    /// The task handle of the [`listen_to_ignored_users_task`].
+    _ignored_users_task_handle: Option<AbortOnDrop<()>>,
 
     /// The task handle of the [`compute_latest_events_task`].
     _computation_task_handle: AbortOnDrop<()>,
@@ -127,6 +130,16 @@ impl LatestEvents {
         ))
         .abort_on_drop();
 
+        // The task listening to the ignored users.
+        let ignored_users_task_handle = registered_rooms
+            .weak_client
+            .get()
+            .map(|client| client.subscribe_to_ignore_user_list_changes())
+            .map(|changes| {
+                spawn(listen_to_ignored_users_task(registered_rooms.clone(), changes))
+                    .abort_on_drop()
+            });
+
         // The task computing the new latest events.
         let computation_task_handle = spawn(compute_latest_events_task(
             registered_rooms.clone(),
@@ -138,6 +151,7 @@ impl LatestEvents {
             state: Arc::new(LatestEventsState {
                 registered_rooms,
                 _listen_task_handle: listen_task_handle,
+                _ignored_users_task_handle: ignored_users_task_handle,
                 _computation_task_handle: computation_task_handle,
             }),
         }
@@ -473,6 +487,51 @@ enum LatestEventQueueUpdate {
         /// The notable update reasons.
         reasons: RoomInfoNotableUpdateReasons,
     },
+}
+
+/// The task responsible to compute all the latest events again when a user is
+/// ignored, or isn't ignored anymore.
+///
+/// It includes the rooms nobody listens to yet, because no sync has brought
+/// anything for them since the client has started: the value restored from the
+/// store can be an event of this user.
+async fn listen_to_ignored_users_task(
+    registered_rooms: Arc<RegisteredRooms>,
+    mut ignored_users_changes: Subscriber<Vec<OwnedUserId>>,
+) {
+    let mut is_start = true;
+
+    while is_start || ignored_users_changes.next().await.is_some() {
+        let Some(client) = registered_rooms.weak_client.get() else {
+            return;
+        };
+
+        for room in client.joined_rooms() {
+            // The client may have been stopped before the last change was
+            // handled.
+            if is_start
+                && !matches!(
+                    room.latest_event(),
+                    LatestEventValue::Remote(event) if client.is_from_ignored_user(event.raw())
+                )
+            {
+                continue;
+            }
+
+            let room_id = room.room_id().to_owned();
+
+            if let Err(error) = registered_rooms.for_room(&room_id).await {
+                warn!(?room_id, ?error, "Failed to listen to the latest event of the room");
+                continue;
+            }
+
+            let _ = registered_rooms
+                .latest_event_queue_sender
+                .send(LatestEventQueueUpdate::EventCache { room_id });
+        }
+
+        is_start = false;
+    }
 }
 
 /// The task responsible to listen to the [`EventCache`], the [`SendQueue`] and

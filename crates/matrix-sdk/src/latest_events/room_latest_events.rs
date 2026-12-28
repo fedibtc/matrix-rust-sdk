@@ -25,6 +25,7 @@ use super::{
 };
 use crate::{
     Room,
+    client::is_from_ignored_user,
     event_cache::{
         BackPaginationOutcome, EventCache, EventCacheError, RoomEventCache,
         back_pagination_queue::{self, BackPaginationRequest},
@@ -310,6 +311,7 @@ impl RoomLatestEventsWriteGuard {
 
         let own_user_id = own_user_id.to_owned();
         let power_levels = power_levels.cloned();
+        let ignored_users = room.client().base_client().ignored_users();
 
         // This filters each batch to spot a candidate and `Builder::new_remote`
         // filters the same events again when it computes the value afterwards.
@@ -318,7 +320,9 @@ impl RoomLatestEventsWriteGuard {
         // loaded.
         let stop = move |outcome: &BackPaginationOutcome| {
             let found = outcome.events.iter().any(|event| {
-                filter_timeline_event(event, None, &own_user_id, power_levels.as_ref()).is_break()
+                !is_from_ignored_user(event.raw(), &ignored_users)
+                    && filter_timeline_event(event, None, &own_user_id, power_levels.as_ref())
+                        .is_break()
             });
 
             if found { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
@@ -736,6 +740,78 @@ mod tests {
 
         assert_let_timeout!(Some(LatestEventValue::None) = latest_event.next());
         assert_matches!(client.get_room(room_id).unwrap().latest_event(), LatestEventValue::None);
+    }
+
+    /// A message of a user who gets ignored isn't the latest event anymore,
+    /// until they aren't ignored anymore. No sync has brought anything for the
+    /// room since the client has started, so nobody listens to it.
+    #[async_test]
+    async fn test_latest_event_skips_the_ignored_users() {
+        let room_id = room_id!("!r0");
+        let alice = user_id!("@alice:example.org");
+        let bob = user_id!("@bob:example.org");
+        let f = EventFactory::new().room(room_id);
+
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+
+        let from_alice = f.text_msg("hello").sender(alice).event_id(event_id!("$1")).into_event();
+        let from_bob = f.text_msg("hi").sender(bob).event_id(event_id!("$2")).into_event();
+
+        client
+            .event_cache_store()
+            .lock()
+            .await
+            .unwrap()
+            .as_clean()
+            .unwrap()
+            .handle_linked_chunk_updates(
+                LinkedChunkId::Room(room_id),
+                vec![
+                    Update::NewItemsChunk {
+                        previous: None,
+                        new: ChunkIdentifier::new(0),
+                        next: None,
+                    },
+                    Update::PushItems {
+                        at: Position::new(ChunkIdentifier::new(0), 0),
+                        items: vec![from_alice, from_bob.clone()],
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+        client
+            .base_client()
+            .get_or_create_room(room_id, RoomState::Joined)
+            .update_and_save_room_info(|mut info| {
+                info.set_latest_event(LatestEventValue::Remote(from_bob));
+                (info, RoomInfoNotableUpdateReasons::LATEST_EVENT)
+            })
+            .await
+            .unwrap();
+        client.latest_events().await.unwrap();
+
+        for (ignored, expected) in [(vec![bob.to_owned()], "$1"), (vec![], "$2")] {
+            server
+                .mock_sync()
+                .ok_and_run(&client, |sync_builder| {
+                    sync_builder.add_global_account_data(f.ignored_user_list(ignored));
+                })
+                .await;
+
+            timeout(Duration::from_secs(5), async {
+                loop {
+                    let latest_event = client.get_room(room_id).unwrap().latest_event();
+                    if latest_event.event_id().is_some_and(|event_id| event_id == expected) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
     }
 
     /// The same, when nobody listened to the room yet when it was paginated.

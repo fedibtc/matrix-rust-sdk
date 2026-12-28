@@ -731,6 +731,38 @@ impl EventCacheInner {
         Ok(())
     }
 
+    /// Apply a change of the ignored users to all the rooms.
+    ///
+    /// The observers of the caches receive all the events again, to hide or
+    /// show the ones they must. Then the unread counts are updated, as far
+    /// as possible: a hidden event that isn't in memory still counts, and
+    /// the count only goes up again with the next event of the room when a
+    /// user isn't ignored anymore.
+    async fn handle_ignored_users_change(&self) {
+        self.state.resend_events().await;
+
+        let Ok(client) = self.client() else {
+            return;
+        };
+
+        for room in client.rooms() {
+            if room.read_receipts().num_unread == 0 {
+                continue;
+            }
+
+            if let Err(error) = self.recount_after_ignored_users_change(room.room_id()).await {
+                error!(room_id = ?room.room_id(), %error, "Failed to update the unread counts");
+            }
+        }
+    }
+
+    async fn recount_after_ignored_users_change(&self, room_id: &RoomId) -> Result<()> {
+        let caches = self.all_caches_for_room(room_id).await?;
+        let mut state = caches.room().state().write().await?;
+
+        state.recount_after_ignored_users_change().await
+    }
+
     /// Clears all the rooms' data.
     async fn clear_all_rooms(&self) -> Result<()> {
         // Okay, here's where things get delicate.

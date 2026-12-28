@@ -279,6 +279,14 @@ The commit that adds this entry
 - **Change:** the pinned events keep their pending store updates, and a thread drops them only after replacing an event.
 - **Drop when:** upstream fixes it. It hasn't yet, as of `760b18645` (26 December 2026).
 
+### Blocking a user keeps the stored events
+
+The commit that adds this entry
+
+- **Why:** when the list of ignored users changed, all the stored events of all the rooms were deleted, and loaded again from the server. The events that the server has deleted since, as its retention policy does with old messages, were lost.
+- **Change:** nothing is deleted. The events of ignored users stay in the store, and are hidden where they are read: the timeline, replies and thread summaries that quote them, the latest event and the unread counts. State events are never hidden. `Client::is_from_ignored_user` tells an app that reads the event cache directly which events to hide. When a user isn't ignored anymore, the events are shown again. Those that the server held back in the meantime are not requested.
+- **Drop when:** upstream keeps the stored events when the list changes.
+
 ### Outdated pagination overwrites the status
 
 `cd73ecace`
@@ -308,6 +316,14 @@ The commit that adds this entry
   - `RoomEventCache::events` and `subscribe` don't include the sent events. Use `events_with_sent_events` or `subscribe_with_sent_events`. `find_event` finds both.
 - **In a rebase:** keep `insert_sent_event_from_send_queue` from adding events to the room's linked chunk, which is what upstream does since `40738ae11`. Upstream's `test_local_echo_to_send_event_has_encryption_info` and `test_toggling_reaction` expect that a sent event stops being local without a sync; ours don't.
 - **Drop when:** upstream no longer adds sent events to the room's events before a sync brings them.
+
+### Abort a send without a redaction
+
+The commit that adds this entry
+
+- **Why:** `SendHandle::abort` redacts an event that is being sent once it's out. For a canceled chat payment the app wants to tell the recipient instead, and needs to know how the send ended.
+- **Change:** adds `SendHandle::abort_unless_being_sent`, which says whether the event was removed, is being sent, or isn't in the queue any more.
+- **Drop when:** upstream can abort only what isn't being sent. It doesn't yet.
 
 ### Fedi's group tips don't count as unread
 

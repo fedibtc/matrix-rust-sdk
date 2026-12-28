@@ -39,8 +39,8 @@ use super::{
     metadata::EventMeta,
 };
 use crate::timeline::{
-    EmbeddedEvent, Profile, ThreadSummary, TimelineDetails, TimelineEventItemId, TimelineUniqueId,
-    VirtualTimelineItem,
+    EmbeddedEvent, InReplyToDetails, Profile, ThreadSummary, TimelineDetails, TimelineEventItemId,
+    TimelineUniqueId, VirtualTimelineItem,
     algorithms::{rfind_event_by_item_id, rfind_event_item},
     controller::TimelineFocusKind,
     event_handler::{FailedToParseEvent, RemovedItem, TimelineAction},
@@ -226,6 +226,10 @@ impl<'a, P: RoomDataProvider> TimelineStateTransaction<'a, P> {
         date_divider_adjuster: &mut DateDividerAdjuster,
     ) {
         let raw_event = event.raw();
+
+        if room_data_provider.is_from_ignored_user(raw_event) {
+            return;
+        }
 
         let deserialized = match raw_event.deserialize() {
             Ok(deserialized) => deserialized,
@@ -777,6 +781,73 @@ impl<'a, P: RoomDataProvider> TimelineStateTransaction<'a, P> {
             .map(Box::new)
     }
 
+    /// Remove what the replies that aren't sent yet quote of an event. The
+    /// other replies are built again when the ignored users change.
+    fn remove_quotes_from_local_replies(&mut self, event_id: &EventId) {
+        let replies: Vec<_> = self
+            .items
+            .iter_locals_region()
+            .filter_map(|(index, item)| {
+                let event_item = item.as_event()?;
+                let msglike = event_item.content().as_msglike()?;
+                let in_reply_to = msglike.in_reply_to.as_ref()?;
+
+                (in_reply_to.event_id == event_id).then(|| {
+                    let content = msglike.with_in_reply_to(InReplyToDetails {
+                        event_id: event_id.to_owned(),
+                        event: TimelineDetails::Unavailable,
+                    });
+
+                    (
+                        index,
+                        item.with_kind(
+                            event_item.with_content(TimelineItemContent::MsgLike(content)),
+                        ),
+                    )
+                })
+            })
+            .collect();
+
+        for (index, item) in replies {
+            self.items.replace(index, item);
+        }
+    }
+
+    /// Handle a remote event whose sender is ignored: it has no item, and
+    /// doesn't change the item of another event, but its position is
+    /// remembered. See [`ObservableItems::all_remote_events`].
+    ///
+    /// Returns whether an item has been removed from the timeline.
+    async fn handle_ignored_user_event(
+        &mut self,
+        event: TimelineEvent,
+        position: TimelineItemPosition,
+        room_data_provider: &P,
+        settings: &TimelineSettings,
+    ) -> RemovedItem {
+        let Some(event_id) = event.event_id() else {
+            return false;
+        };
+        let sender = event.sender();
+
+        self.add_or_update_remote_event(
+            EventMeta::new(event_id.to_owned(), sender.as_deref(), false, false, None),
+            sender.as_deref(),
+            event.timestamp(),
+            position,
+            room_data_provider,
+            settings,
+        )
+        .await;
+
+        if let TimelineItemPosition::UpdateAt { timeline_item_index } = position {
+            self.items.remove(timeline_item_index);
+            return true;
+        }
+
+        false
+    }
+
     /// Handle a remote event.
     ///
     /// Returns whether an item has been removed from the timeline.
@@ -791,6 +862,16 @@ impl<'a, P: RoomDataProvider> TimelineStateTransaction<'a, P> {
         profiles: &mut HashMap<OwnedUserId, Option<Profile>>,
         recycled_timeline_id: Option<TimelineUniqueId>,
     ) -> RemovedItem {
+        if room_data_provider.is_from_ignored_user(event.raw()) {
+            if let Some(event_id) = event.event_id() {
+                self.remove_quotes_from_local_replies(event_id);
+            }
+
+            return self
+                .handle_ignored_user_event(event, position, room_data_provider, settings)
+                .await;
+        }
+
         let is_highlighted =
             event.push_actions().is_some_and(|actions| actions.iter().any(Action::is_highlight));
 
@@ -1179,6 +1260,11 @@ impl<'a, P: RoomDataProvider> TimelineStateTransaction<'a, P> {
                     ObservableItemsTransactionEntry::remove_timeline_index_and_remote_event(entry);
                 }
             });
+
+            // Forget the remote events without an item too.
+            while let Some(event_index) = self.items.all_remote_events().last_index() {
+                self.items.remove_remote_event(event_index);
+            }
 
             // Remove adjacent date dividers.
             let mut idx = 0;

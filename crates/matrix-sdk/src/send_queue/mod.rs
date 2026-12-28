@@ -1849,6 +1849,29 @@ impl QueueStorage {
         Ok(removed)
     }
 
+    /// Remove an event that has been pushed with [`Self::push`] with the given
+    /// transaction id, unless it's being sent right now.
+    async fn cancel_event_unless_being_sent(
+        &self,
+        transaction_id: &TransactionId,
+    ) -> Result<AbortOutcome, RoomSendQueueStorageError> {
+        let guard = self.store.lock().await;
+
+        if guard.being_sent.as_ref().map(|info| info.transaction_id.as_ref())
+            == Some(transaction_id)
+        {
+            return Ok(AbortOutcome::BeingSent);
+        }
+
+        let removed = guard
+            .client()?
+            .state_store()
+            .remove_send_queue_request(&self.room_id, transaction_id)
+            .await?;
+
+        Ok(if removed { AbortOutcome::Aborted } else { AbortOutcome::NotQueued })
+    }
+
     /// Replace an event that has been sent with [`Self::push`] with the given
     /// transaction id, before it's been actually sent.
     ///
@@ -3229,6 +3252,20 @@ pub struct SendHandle {
     pub created_at: MilliSecondsSinceUnixEpoch,
 }
 
+/// What [`SendHandle::abort_unless_being_sent`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AbortOutcome {
+    /// The event was removed from the queue, and no request for it will follow.
+    ///
+    /// An earlier request that failed can still have reached the homeserver, if
+    /// only its answer was lost.
+    Aborted,
+    /// The event is being sent, and may reach the homeserver.
+    BeingSent,
+    /// The event isn't in the queue any more: it was sent, or aborted before.
+    NotQueued,
+}
+
 impl SendHandle {
     /// Creates a new [`SendHandle`].
     #[cfg(test)]
@@ -3323,6 +3360,42 @@ impl SendHandle {
             debug!("local echo didn't exist anymore, can't abort");
             Ok(false)
         }
+    }
+
+    /// Aborts the sending of the event, unless it was sent or is being sent.
+    ///
+    /// Unlike [`Self::abort`], this never leads to a redaction. If the event is
+    /// being sent, nothing changes: call this again to learn how it ended. It's
+    /// back in the queue if it failed.
+    ///
+    /// This doesn't work for media uploads.
+    #[instrument(skip(self), fields(room_id = %self.room.inner.room.room_id(), txn_id = %self.transaction_id))]
+    pub async fn abort_unless_being_sent(&self) -> Result<AbortOutcome, RoomSendQueueStorageError> {
+        self.nyi_for_uploads()?;
+
+        let queue = &self.room.inner.queue;
+
+        // A reaction waits as a dependent request until its event was sent.
+        let outcome = if queue
+            .remove_dependent_send_queue_request(&self.transaction_id.clone().into())
+            .await?
+        {
+            AbortOutcome::Aborted
+        } else {
+            queue.cancel_event_unless_being_sent(&self.transaction_id).await?
+        };
+
+        if outcome == AbortOutcome::Aborted {
+            // Wake up the queue, in case it was blocked on this request being
+            // wedged.
+            self.room.inner.notifier.notify_one();
+
+            self.room.send_update(RoomSendQueueUpdate::CancelledLocalEvent {
+                transaction_id: self.transaction_id.clone(),
+            });
+        }
+
+        Ok(outcome)
     }
 
     /// Edits the content of a local echo with a raw event content.

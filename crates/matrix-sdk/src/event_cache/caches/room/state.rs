@@ -845,6 +845,23 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         Ok(())
     }
 
+    /// Update the unread counts if some of the loaded events must not be
+    /// counted because their sender is ignored.
+    pub async fn recount_after_ignored_users_change(&mut self) -> Result<(), EventCacheError> {
+        let Some(room) = self.state.weak_room.get() else {
+            return Ok(());
+        };
+
+        let client = room.client();
+        let has_ignored_event = self
+            .state
+            .room_linked_chunk
+            .events()
+            .any(|(_pos, event)| client.is_from_ignored_user(event.raw()));
+
+        if has_ignored_event { self.update_read_receipts(None).await } else { Ok(()) }
+    }
+
     /// Update read receipts for all events in the room, based on the current
     /// state of the in-memory linked chunk.
     pub async fn update_read_receipts(
@@ -860,7 +877,7 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         let mut read_receipts = prev_read_receipts.clone();
 
         let client = room.client();
-        let event_filter = RoomReadReceiptEventFilter::new(&self.state, client.state_store());
+        let event_filter = RoomReadReceiptEventFilter::new(&self.state, &client);
 
         compute_unread_counts(
             &self.state.own_user_id,

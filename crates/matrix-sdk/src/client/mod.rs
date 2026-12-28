@@ -79,8 +79,9 @@ use ruma::{
     },
     assign,
     events::{
-        AnyToDeviceEvent, ToDeviceEventType, beacon_info::OriginalSyncBeaconInfoEvent,
-        direct::DirectUserIdentifier, room::encryption::PossiblyRedactedRoomEncryptionEventContent,
+        AnySyncTimelineEvent, AnyToDeviceEvent, ToDeviceEventType,
+        beacon_info::OriginalSyncBeaconInfoEvent, direct::DirectUserIdentifier,
+        room::encryption::PossiblyRedactedRoomEncryptionEventContent,
     },
     presence::PresenceState,
     push::Ruleset,
@@ -4004,6 +4005,16 @@ impl Client {
         self.base_client().is_user_ignored(user_id).await
     }
 
+    /// Whether an event must be hidden because the current user ignores its
+    /// sender.
+    ///
+    /// The homeserver doesn't send these events, except for the state events,
+    /// which are never hidden. This is for the ones received before the user
+    /// was ignored.
+    pub fn is_from_ignored_user(&self, event: &Raw<AnySyncTimelineEvent>) -> bool {
+        is_from_ignored_user(event, &self.base_client().ignored_users())
+    }
+
     /// Gets the `max_upload_size` value from the homeserver, getting either a
     /// cached value or with a `/_matrix/client/v1/media/config` request if it's
     /// missing.
@@ -4307,6 +4318,22 @@ pub struct ToDeviceMessage {
     /// When present, its `sender` is the cryptographically attested sender of
     /// the message, and should be trusted over the `sender` field of the event.
     pub encryption_info: Option<EncryptionInfo>,
+}
+
+/// Whether `event` is a message-like event sent by one of `ignored_users`. See
+/// [`Client::is_from_ignored_user`].
+pub(crate) fn is_from_ignored_user(
+    event: &Raw<AnySyncTimelineEvent>,
+    ignored_users: &[OwnedUserId],
+) -> bool {
+    !ignored_users.is_empty()
+        && event
+            .get_field::<OwnedUserId>("sender")
+            .ok()
+            .flatten()
+            .is_some_and(|sender| ignored_users.contains(&sender))
+        // A state event has a state key.
+        && event.get_field::<serde::de::IgnoredAny>("state_key").ok().flatten().is_none()
 }
 
 /// Whether a to-device event type is used by the SDK for its own crypto

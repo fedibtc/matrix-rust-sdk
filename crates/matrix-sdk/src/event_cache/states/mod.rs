@@ -21,6 +21,8 @@ use std::{
     sync::Arc,
 };
 
+use eyeball_im::VectorDiff;
+use imbl::Vector;
 use matrix_sdk_base::{
     event_cache::store::{EventCacheStoreLock, EventCacheStoreLockGuard, EventCacheStoreLockState},
     timer,
@@ -35,6 +37,7 @@ use super::{
     caches::{
         TimelineVectorDiffs,
         event_focused::{EventFocusedCacheKey, EventFocusedCacheState},
+        event_linked_chunk::EventLinkedChunk,
         pinned_events::PinnedEventsCacheState,
         room::{self, RoomEventCacheState},
         thread::{self, ThreadEventCacheState},
@@ -279,6 +282,53 @@ impl StateLock {
         }
 
         Ok(())
+    }
+
+    /// Send all the in-memory events again to the observers of the caches, so
+    /// that they decide again which ones they show. Nothing changes in the
+    /// caches or in the store.
+    pub(super) async fn resend_events(&self) {
+        // With this lock, no other update can be sent in the meantime.
+        let state = self.inner.locked_state.read().await;
+
+        let diffs_of = |linked_chunk: &EventLinkedChunk| {
+            let events: Vector<_> =
+                linked_chunk.events().map(|(_position, event)| event.clone()).collect();
+
+            (!events.is_empty()).then(|| TimelineVectorDiffs {
+                diffs: vec![VectorDiff::Clear, VectorDiff::Append { values: events }],
+                origin: EventsOrigin::Cache,
+            })
+        };
+
+        for StateForRoom { room, threads, pinned_events, event_focused } in state.by_room.values() {
+            if let Some(room) = room
+                && let Some(diffs) = diffs_of(room.room_linked_chunk())
+            {
+                room.update_sender
+                    .send(room::RoomEventCacheUpdate::UpdateTimelineEvents(diffs), None);
+            }
+
+            for thread in threads.values() {
+                if let Some(diffs) = diffs_of(&thread.thread_linked_chunk) {
+                    thread
+                        .update_sender
+                        .send(thread::ThreadEventCacheUpdate::UpdateTimelineEvents(diffs), None);
+                }
+            }
+
+            if let Some(pinned_events) = pinned_events
+                && let Some(diffs) = diffs_of(pinned_events.linked_chunk())
+            {
+                pinned_events.update_sender.send(diffs);
+            }
+
+            for event_focused in event_focused.values() {
+                if let Some(diffs) = diffs_of(event_focused.linked_chunk()) {
+                    let _ = event_focused.update_sender.send(diffs);
+                }
+            }
+        }
     }
 
     /// Insert a new cache state at location `cache_state_selector` if none

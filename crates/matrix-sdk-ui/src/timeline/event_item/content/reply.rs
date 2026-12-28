@@ -104,6 +104,10 @@ impl EmbeddedEvent {
             _ => (timeline_event.kind.into_raw(), None),
         };
 
+        if room_data_provider.is_from_ignored_user(&raw_event) {
+            return Ok(None);
+        }
+
         let event = match raw_event.deserialize() {
             Ok(event) => event,
             Err(err) => {
