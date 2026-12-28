@@ -271,6 +271,14 @@ The commit that adds this entry
 - **Change:** once a pagination has reached the start of the room, as the server knows it, a latest event that isn't among the room's events is erased. Before, a pagination that found nothing didn't recompute the latest event, and an event that can't be the latest one was enough to keep the old value. Only a pagination tells: without one, the server may still have the message, even if the stored events have no gap. A room that sync hasn't mentioned since the start isn't listened to: the app has to call `LatestEvents::listen_to_room` when it opens one.
 - **Drop when:** upstream erases such a latest event.
 
+### Room list after missed updates
+
+The commit that adds this entry
+
+- **Why:** the latest events and the room list follow the changes through channels that hold a limited number of updates. When many rooms changed at once, updates were missed. The task that computes the latest events then stopped until the next start of the app, as if the channel had been closed. The room list kept the old place of the rooms whose updates it missed.
+- **Change:** after missed updates, the task goes on. If they came from the event cache, the rooms that are listened to and have stored events get their latest event computed again; if they were about the room info, the invites do. The room list refreshes all its rooms. Missed updates of the send queue are not made up for: a room can keep showing a message as unsent, as its latest event.
+- **Drop when:** upstream handles missed updates in both places.
+
 ### First pinned message after a late room key
 
 `d01b6baab`

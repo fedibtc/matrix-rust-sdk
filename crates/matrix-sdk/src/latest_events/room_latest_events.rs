@@ -14,7 +14,7 @@
 
 use std::{collections::HashMap, ops::ControlFlow, sync::Arc};
 
-use matrix_sdk_base::RoomInfoNotableUpdateReasons;
+use matrix_sdk_base::{RoomInfoNotableUpdateReasons, RoomState};
 use ruma::{EventId, OwnedEventId, UserId, events::room::power_levels::RoomPowerLevels};
 use tokio::sync::{OnceCell, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 use tracing::{debug, error, instrument, warn};
@@ -211,6 +211,39 @@ impl RoomLatestEventsWriteGuard {
             latest_event
                 .update_with_event_cache(room_event_cache, own_user_id, power_levels.as_ref())
                 .await;
+        }
+    }
+
+    /// Update the latest events for the room and its threads, after updates of
+    /// the event cache have been missed, maybe for another room.
+    ///
+    /// Contrary to [`Self::update_with_event_cache`], nothing says that the
+    /// room has been emptied if it has no events: they may never have been
+    /// loaded. Its latest event is kept then, unless the server has no events
+    /// either.
+    pub async fn update_after_missed_event_cache_updates(&mut self) {
+        let Some(room) = self.inner.weak_room.get() else {
+            return;
+        };
+
+        // The latest event of an invite comes from the room info.
+        if room.state() == RoomState::Invited {
+            return;
+        }
+
+        let event_cache = &self.inner.event_cache;
+        let has_events = match event_cache.room(room.room_id()).await {
+            Ok((room_event_cache, _drop_handles)) => {
+                matches!(
+                    room_event_cache.rfind_map_event_in_memory_by(|_| Some(())).await,
+                    Ok(Some(()))
+                )
+            }
+            Err(_) => false,
+        };
+
+        if has_events || event_cache.has_paginated_to_start(room.room_id()).await {
+            self.update_with_event_cache().await;
         }
     }
 
