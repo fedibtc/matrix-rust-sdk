@@ -26,8 +26,9 @@ use matrix_sdk_base::{
 use ruma::{
     MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedTransactionId, TransactionId, UserId,
     events::{
-        AnyMessageLikeEventContent, AnySyncStateEvent, AnySyncTimelineEvent, SyncStateEvent,
-        relation::Replacement,
+        AnyMessageLikeEventContent, AnySyncStateEvent, AnySyncTimelineEvent, MessageLikeEventType,
+        SyncStateEvent,
+        relation::{RelationType, Replacement},
         room::{
             member::MembershipChange,
             message::{MessageType, Relation, RoomMessageEventContent},
@@ -42,7 +43,7 @@ use super::NeedMoreEvents;
 use crate::{
     Room,
     client::is_from_ignored_user,
-    event_cache::{RFindMapOutcome, RoomEventCache},
+    event_cache::{FEDI_SILENT_REL_TYPES, RFindMapOutcome, RoomEventCache},
     room::Invite,
     send_queue::RoomSendQueueUpdate,
 };
@@ -190,9 +191,15 @@ impl Builder {
             }
         };
 
+        // The current value has been decrypted, and turns out to be unsuitable,
+        // e.g. it is the response to a poll.
+        let current_value_has_become_unsuitable = current_value_is_known
+            && matches!(&current_event, LatestEventValue::Remote(event) if is_encrypted(event));
+
         // When the room has been emptied, or when the sender is now ignored, we
         // must erase any previous value.
-        if room_has_been_emptied || current_value_is_ignored {
+        if room_has_been_emptied || current_value_is_ignored || current_value_has_become_unsuitable
+        {
             current_value_must_be_erased = true;
         }
 
@@ -745,6 +752,14 @@ fn filter_continue_with_edit(edited_event_id: OwnedEventId) -> ControlFlow<(), F
     })
 }
 
+/// Whether the event is still encrypted, i.e. it couldn't be decrypted (yet).
+pub fn is_encrypted(event: &TimelineEvent) -> bool {
+    matches!(
+        event.raw().get_field::<MessageLikeEventType>("type"),
+        Ok(Some(MessageLikeEventType::RoomEncrypted))
+    )
+}
+
 /// Filter a [`TimelineEvent`].
 ///
 /// Be careful:
@@ -843,9 +858,18 @@ fn filter_any_message_like_event_content(
         }
 
         // `m.room.encrypted`
-        AnyMessageLikeEventContent::RoomEncrypted(_) => {
-            // **explicitly** not suitable.
-            filter_continue()
+        //
+        // An event that can't be decrypted (yet) is suitable: it tells that
+        // something new has come. Its relation is in the clear, so what isn't a
+        // message of its own can be skipped, as it is once decrypted.
+        AnyMessageLikeEventContent::RoomEncrypted(content) => {
+            match content.relates_to.and_then(|relation| relation.rel_type()) {
+                Some(RelationType::Replacement | RelationType::Annotation) => filter_continue(),
+                Some(rel_type) if FEDI_SILENT_REL_TYPES.contains(&rel_type.as_str()) => {
+                    filter_continue()
+                }
+                _ => filter_break(),
+            }
         }
 
         // Everything else is considered not suitable.
@@ -919,6 +943,7 @@ mod filter_tests {
     use std::ops::Not;
 
     use assert_matches::assert_matches;
+    use matrix_sdk_base::deserialized_responses::TimelineEvent;
     use matrix_sdk_test::event_factory::{EventFactory, PreviousMembership};
     use ruma::{
         event_id,
@@ -926,8 +951,11 @@ mod filter_tests {
             room::{member::MembershipState, message::RoomMessageEventContent},
             rtc::notification::NotificationType,
         },
-        owned_event_id, owned_user_id, user_id,
+        owned_event_id, owned_user_id,
+        serde::Raw,
+        user_id,
     };
+    use serde_json::json;
 
     use super::{ControlFlow, FilterContinue, filter_timeline_event};
 
@@ -1113,27 +1141,65 @@ mod filter_tests {
         );
     }
 
+    fn encrypted_event(relates_to: serde_json::Value) -> TimelineEvent {
+        TimelineEvent::from_plaintext(
+            Raw::new(&json!({
+                "content": {
+                    "algorithm": "m.megolm.v1.aes-sha2",
+                    "ciphertext": "cipher",
+                    "session_id": "session_id",
+                    "m.relates_to": relates_to,
+                },
+                "event_id": "$ev1",
+                "origin_server_ts": 42,
+                "sender": "@mnt_io:matrix.org",
+                "type": "m.room.encrypted",
+            }))
+            .unwrap()
+            .cast_unchecked(),
+        )
+    }
+
     #[test]
-    fn test_encrypted_room_message() {
-        assert_latest_event_content!(
-            event | event_factory | {
-                event_factory
-                    .event(ruma::events::room::encrypted::RoomEncryptedEventContent::new(
-                        ruma::events::room::encrypted::EncryptedEventScheme::MegolmV1AesSha2(
-                            ruma::events::room::encrypted::MegolmV1AesSha2ContentInit {
-                                ciphertext: "cipher".to_owned(),
-                                sender_key: "sender_key".to_owned(),
-                                device_id: "device_id".into(),
-                                session_id: "session_id".to_owned(),
-                            }
-                            .into(),
-                        ),
-                        None,
-                    ))
-                    .into_event()
-            }
-            is not a candidate
-        );
+    fn test_encrypted_message() {
+        for relates_to in [
+            json!(null),
+            json!({ "m.in_reply_to": { "event_id": "$ev0" } }),
+            json!({ "rel_type": "m.thread", "event_id": "$ev0" }),
+            json!({ "rel_type": "m.reference", "event_id": "$ev0" }),
+        ] {
+            assert_matches!(
+                filter_timeline_event(
+                    &encrypted_event(relates_to),
+                    None,
+                    user_id!("@mnt_io:matrix.org"),
+                    None
+                ),
+                ControlFlow::Break(())
+            );
+        }
+    }
+
+    /// The relation of an encrypted event tells that it isn't a message of its
+    /// own.
+    #[test]
+    fn test_encrypted_event_that_is_not_a_message() {
+        for rel_type in ["m.replace", "m.annotation", "xyz.fedi.tip", "xyz.fedi.chatapp.update"] {
+            assert_matches!(
+                filter_timeline_event(
+                    &encrypted_event(
+                        json!({ "rel_type": rel_type, "event_id": "$ev0", "key": "👍" }),
+                    ),
+                    None,
+                    user_id!("@mnt_io:matrix.org"),
+                    None
+                ),
+                ControlFlow::Continue(FilterContinue {
+                    current_value_must_be_erased: false,
+                    edited_event_id: None
+                })
+            );
+        }
     }
 
     #[test]

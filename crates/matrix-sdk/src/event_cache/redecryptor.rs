@@ -1327,12 +1327,13 @@ mod tests {
         EventId, RoomId, RoomVersionId, UserId, device_id, event_id,
         events::{
             AnySyncTimelineEvent, MessageLikeEventContent,
+            poll::unstable_response::UnstablePollResponseEventContent,
             relation::Thread,
             room::message::{
                 AddMentions, ReplyMetadata, ReplyWithinThread, RoomMessageEventContent,
             },
         },
-        room_id,
+        owned_event_id, room_id,
         serde::Raw,
         user_id,
     };
@@ -1618,6 +1619,51 @@ mod tests {
         assert_eq!(values[0].event_id(), Some(reply_id));
     }
 
+    /// A reply that can't be decrypted isn't the latest one of its thread, even
+    /// if it's the latest event of the room.
+    #[cfg(feature = "sqlite")]
+    #[async_test]
+    async fn test_thread_summary_skips_encrypted_replies() {
+        let room_id = room_id!("!test:localhost");
+        let root_id = event_id!("$root");
+        let reply_id = event_id!("$reply");
+        let encrypted_id = event_id!("$encrypted");
+        let directory = tempfile::tempdir().unwrap();
+
+        let (alice, bob, server) = set_up_clients_with_sqlite(
+            room_id,
+            directory.path(),
+            ThreadingSupport::Enabled { with_subscriptions: false },
+        )
+        .await;
+
+        let latest_events = bob.latest_events().await.unwrap();
+        latest_events.listen_to_room(room_id).await.unwrap();
+        let event_cache = bob.event_cache().unwrap();
+        let (thread_cache, _drop_handles) = event_cache.thread(room_id, root_id).await.unwrap();
+
+        let f = EventFactory::new().room(room_id).sender(alice.user_id().unwrap());
+        let reply = f.text_msg("Reply").in_thread(root_id, root_id).event_id(reply_id);
+        sync_room(&server, &bob, JoinedRoomBuilder::new(room_id).add_timeline_event(reply)).await;
+
+        let (encrypted, _room_key) = send_encrypted(
+            &server,
+            &alice,
+            room_id,
+            encrypted_id,
+            make_thread_reply_event_content(root_id, alice.user_id().unwrap()),
+        )
+        .await;
+        sync_room(&server, &bob, JoinedRoomBuilder::new(room_id).add_timeline_event(encrypted))
+            .await;
+
+        let room = bob.get_room(room_id).unwrap();
+        wait_for_latest_event(&room, Some((encrypted_id, "m.room.encrypted"))).await;
+        let summary = thread_cache.update_thread_summary().await.unwrap();
+        assert_eq!(summary.num_replies, 2);
+        assert_eq!(summary.latest_reply.as_deref(), Some(reply_id));
+    }
+
     #[async_test]
     async fn test_latest_event_after_late_room_key() {
         latest_event_after_late_room_key(false).await;
@@ -1628,8 +1674,77 @@ mod tests {
         latest_event_after_late_room_key(true).await;
     }
 
-    /// A message that is decrypted late becomes the latest event of its room,
-    /// also when nobody listens to the room, as after a restart.
+    /// The type of the latest event of a room, which tells whether it has been
+    /// decrypted.
+    fn latest_event_type(room: &crate::Room) -> Option<String> {
+        match room.latest_event() {
+            LatestEventValue::Remote(event) => event.raw().get_field("type").unwrap(),
+            _ => None,
+        }
+    }
+
+    /// Wait until the latest event of a room is the expected one.
+    async fn wait_for_latest_event(room: &crate::Room, expected: Option<(&EventId, &str)>) {
+        let has_expected_event = || {
+            room.latest_event().event_id().as_deref() == expected.map(|(event_id, _)| event_id)
+                && latest_event_type(room).as_deref() == expected.map(|(_, event_type)| event_type)
+        };
+
+        timeout(
+            async {
+                while !has_expected_event() {
+                    sleep(Duration::from_millis(10)).await;
+                }
+            },
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("expected {expected:?}, got {:?}", room.latest_event()));
+    }
+
+    /// An event that can't be decrypted yet is the latest event of its room,
+    /// and stops being it if it turns out not to be a message.
+    #[async_test]
+    async fn test_latest_event_is_not_a_message_after_late_room_key() {
+        let room_id = room_id!("!test:localhost");
+        let readable_id = event_id!("$readable");
+        let response_id = event_id!("$response");
+
+        for has_readable_message in [true, false] {
+            let (alice, bob, server, _) = set_up_clients(room_id, true, false).await;
+            let latest_events = bob.latest_events().await.unwrap();
+            latest_events.listen_to_room(room_id).await.unwrap();
+            let room = bob.get_room(room_id).unwrap();
+
+            if has_readable_message {
+                let f = EventFactory::new().room(room_id).sender(alice.user_id().unwrap());
+                let readable = f.text_msg("Readable").event_id(readable_id);
+                let update = JoinedRoomBuilder::new(room_id).add_timeline_event(readable);
+                sync_room(&server, &bob, update).await;
+                wait_for_latest_event(&room, Some((readable_id, "m.room.message"))).await;
+            }
+
+            let (event, room_key) = send_encrypted(
+                &server,
+                &alice,
+                room_id,
+                response_id,
+                UnstablePollResponseEventContent::new(vec!["1".to_owned()], owned_event_id!("$p")),
+            )
+            .await;
+            sync_room(&server, &bob, JoinedRoomBuilder::new(room_id).add_timeline_event(event))
+                .await;
+            wait_for_latest_event(&room, Some((response_id, "m.room.encrypted"))).await;
+
+            sync_room_keys(&server, &bob, &[room_key]).await;
+            let expected = has_readable_message.then_some((readable_id, "m.room.message"));
+            wait_for_latest_event(&room, expected).await;
+        }
+    }
+
+    /// A message is the latest event of its room before and after it is
+    /// decrypted late, also when nobody listens to the room, as after a
+    /// restart.
     ///
     /// If `only_stored` is true, the message isn't loaded in memory: it is in a
     /// chunk before the last one, which has only a reaction.
@@ -1661,7 +1776,7 @@ mod tests {
             get_cached_timeline_event_kind(&bob, room_id, late_id).await,
             Some(TimelineEventKind::UnableToDecrypt { .. })
         );
-        assert_eq!(room.latest_event().event_id().as_deref(), Some(event_id!("$readable")));
+        wait_for_latest_event(&room, Some((late_id, "m.room.encrypted"))).await;
 
         if only_stored {
             let reaction = f
@@ -1704,16 +1819,7 @@ mod tests {
         latest_events.forget_room(room_id).await;
         sync_room_keys(&server, &bob, &[room_key]).await;
 
-        timeout(
-            async {
-                while room.latest_event().event_id().as_deref() != Some(late_id) {
-                    sleep(Duration::from_millis(10)).await;
-                }
-            },
-            Duration::from_secs(5),
-        )
-        .await
-        .expect("the decrypted message must become the latest event");
+        wait_for_latest_event(&room, Some((late_id, "m.room.message"))).await;
     }
 
     #[async_test]

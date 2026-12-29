@@ -27,6 +27,7 @@ use tokio::sync::{
     OnceCell, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, broadcast::Sender, mpsc,
 };
 
+pub(crate) use self::read_receipts::FEDI_SILENT_REL_TYPES;
 use self::subscriber::AutoShrinkMessage;
 use super::{
     EventCacheError, EventsOrigin, Result, back_pagination_queue::BackPaginationQueue, states,

@@ -16,8 +16,8 @@ mod builder;
 
 use std::ops::{Deref, DerefMut, Not};
 
-pub use builder::filter_timeline_event;
 use builder::{BufferOfValuesForLocalEvents, Builder};
+pub use builder::{filter_timeline_event, is_encrypted};
 use eyeball::{AsyncLock, ObservableWriteGuard, SharedObservable, Subscriber};
 pub use matrix_sdk_base::latest_event::{
     LatestEventValue, LocalLatestEventValue, RemoteLatestEventValue,
@@ -271,6 +271,14 @@ impl LatestEvent {
                 // The sent event has been received, yes: the event ID is the
                 // same, but the event is no longer local.
                 (LatestEventValue::LocalHasBeenSent { .. }, LatestEventValue::Remote(_)) => true,
+
+                // The event has been decrypted, yes: the event ID is the same,
+                // but the content isn't.
+                (LatestEventValue::Remote(previous), LatestEventValue::Remote(new))
+                    if is_encrypted(previous) && !is_encrypted(new) =>
+                {
+                    true
+                }
 
                 // If both event IDs are known, do an update if they're
                 // different. If either is unknown, the two values cannot be

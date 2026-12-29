@@ -75,7 +75,7 @@ mod tasks;
 #[cfg(feature = "e2e-encryption")]
 pub use redecryptor::{DecryptionRetryRequest, RedecryptorReport};
 
-pub(crate) use self::caches::room::RFindMapOutcome;
+pub(crate) use self::caches::{FEDI_SILENT_REL_TYPES, room::RFindMapOutcome};
 pub use self::{
     back_pagination_queue::BackPaginationQueue,
     caches::{
