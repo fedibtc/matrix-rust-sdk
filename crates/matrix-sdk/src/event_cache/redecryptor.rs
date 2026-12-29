@@ -116,6 +116,7 @@
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
+    iter,
     pin::{Pin, pin},
     sync::Weak,
 };
@@ -163,7 +164,10 @@ use super::{
         EventLocation, event_linked_chunk::EventLinkedChunk, room::RoomEventCacheLinkedChunkUpdate,
     },
 };
-use crate::{Client, Result, Room, encryption::backups::BackupState, room::PushContext};
+use crate::{
+    Client, Result, Room, encryption::backups::BackupState, room::PushContext,
+    sync::subscribe_to_room_latest_events,
+};
 
 type SessionId<'a> = &'a str;
 type OwnedSessionId = String;
@@ -540,6 +544,16 @@ impl EventCacheInner {
                     }),
                     Some(RoomEventCacheGenericUpdate { room_id: room_id.to_owned() }),
                 );
+            } else if maybe_resolved_events.iter().any(|event| event.as_resolved().is_some())
+                && state.room_linked_chunk().revents().next().is_some()
+            {
+                // The events are only in the store, before the loaded ones, so
+                // there are no diffs to send. They can still be the latest
+                // event of the room. A room without loaded events is left out:
+                // it would be taken for an emptied one.
+                let _ = self
+                    .generic_update_sender
+                    .send(RoomEventCacheGenericUpdate { room_id: room_id.to_owned() });
             }
         }
 
@@ -739,6 +753,15 @@ impl EventCacheInner {
                 decrypted_events.iter().map(|resolved_utd| &resolved_utd.event_id).collect();
 
             trace!(?event_ids, "Successfully redecrypted events");
+        }
+
+        // A decrypted event can be the latest one of the room. After a restart,
+        // nobody listens to the room until a sync mentions it, and the room key
+        // comes on its own.
+        if !decrypted_events.is_empty()
+            && let Some(room) = &room
+        {
+            subscribe_to_room_latest_events(&room.client(), iter::once(&room_id.to_owned())).await;
         }
 
         // Replace the events and notify listeners that UTDs have been replaced
@@ -1289,11 +1312,14 @@ mod tests {
         crypto::types::events::room::encrypted::EncryptedToDeviceEvent,
         deserialized_responses::{TimelineEventKind, UnableToDecryptReason, VerificationState},
         event_cache::store::ControlledMemoryStore,
+        linked_chunk::{ChunkIdentifier, LinkedChunkId, Position, Update},
         locks::Mutex,
         sleep::sleep,
         store::StoreConfig,
     };
-    use matrix_sdk_common::{cross_process_lock::CrossProcessLockConfig, executor::spawn};
+    use matrix_sdk_common::{
+        cross_process_lock::CrossProcessLockConfig, executor::spawn, timeout::timeout,
+    };
     use matrix_sdk_test::{
         JoinedRoomBuilder, SyncResponseBuilder, async_test, event_factory::EventFactory,
     };
@@ -1320,8 +1346,9 @@ mod tests {
         encryption::EncryptionSettings,
         event_cache::{
             DecryptionRetryRequest, RoomEventCacheGenericUpdate, RoomEventCacheUpdate,
-            TimelineVectorDiffs,
+            TimelineVectorDiffs, caches::EventLocation,
         },
+        latest_events::LatestEventValue,
         test_utils::mocks::MatrixMockServer,
     };
     #[cfg(feature = "sqlite")]
@@ -1589,6 +1616,104 @@ mod tests {
         assert_let!([VectorDiff::Append { values }] = diffs.as_slice());
         assert_eq!(values.len(), 1);
         assert_eq!(values[0].event_id(), Some(reply_id));
+    }
+
+    #[async_test]
+    async fn test_latest_event_after_late_room_key() {
+        latest_event_after_late_room_key(false).await;
+    }
+
+    #[async_test]
+    async fn test_latest_event_after_late_room_key_for_stored_event() {
+        latest_event_after_late_room_key(true).await;
+    }
+
+    /// A message that is decrypted late becomes the latest event of its room,
+    /// also when nobody listens to the room, as after a restart.
+    ///
+    /// If `only_stored` is true, the message isn't loaded in memory: it is in a
+    /// chunk before the last one, which has only a reaction.
+    async fn latest_event_after_late_room_key(only_stored: bool) {
+        let room_id = room_id!("!test:localhost");
+        let late_id = event_id!("$late_key");
+        let (alice, bob, server, _) = set_up_clients(room_id, true, false).await;
+        let latest_events = bob.latest_events().await.unwrap();
+        let room = bob.get_room(room_id).unwrap();
+
+        let f = EventFactory::new().room(room_id).sender(alice.user_id().unwrap());
+        let readable = f.text_msg("Readable").event_id(event_id!("$readable"));
+        let mut latest_event =
+            latest_events.listen_and_subscribe_to_room(room_id).await.unwrap().unwrap();
+        sync_room(&server, &bob, JoinedRoomBuilder::new(room_id).add_timeline_event(readable))
+            .await;
+        assert_let_timeout!(Some(LatestEventValue::Remote(_)) = latest_event.next());
+
+        let (event, room_key) = send_encrypted(
+            &server,
+            &alice,
+            room_id,
+            late_id,
+            RoomMessageEventContent::text_plain("The key comes later"),
+        )
+        .await;
+        sync_room(&server, &bob, JoinedRoomBuilder::new(room_id).add_timeline_event(event)).await;
+        assert_matches!(
+            get_cached_timeline_event_kind(&bob, room_id, late_id).await,
+            Some(TimelineEventKind::UnableToDecrypt { .. })
+        );
+        assert_eq!(room.latest_event().event_id().as_deref(), Some(event_id!("$readable")));
+
+        if only_stored {
+            let reaction = f
+                .reaction(event_id!("$readable"), "👍")
+                .event_id(event_id!("$reaction"))
+                .into_event();
+            bob.event_cache_store()
+                .lock()
+                .await
+                .unwrap()
+                .as_clean()
+                .unwrap()
+                .handle_linked_chunk_updates(
+                    LinkedChunkId::Room(room_id),
+                    vec![
+                        Update::NewItemsChunk {
+                            previous: Some(ChunkIdentifier::new(0)),
+                            new: ChunkIdentifier::new(1),
+                            next: None,
+                        },
+                        Update::PushItems {
+                            at: Position::new(ChunkIdentifier::new(1), 0),
+                            items: vec![reaction],
+                        },
+                    ],
+                )
+                .await
+                .unwrap();
+
+            let event_cache = bob.event_cache().unwrap();
+            let caches = event_cache.inner.all_caches_for_room(room_id).await.unwrap();
+            caches.room.state().reload_no_preprocessing().await.unwrap();
+            let state = caches.room.state().read().await.unwrap();
+            assert_matches!(
+                state.find_event(late_id).await.unwrap(),
+                Some((EventLocation::Store, _))
+            );
+        }
+
+        latest_events.forget_room(room_id).await;
+        sync_room_keys(&server, &bob, &[room_key]).await;
+
+        timeout(
+            async {
+                while room.latest_event().event_id().as_deref() != Some(late_id) {
+                    sleep(Duration::from_millis(10)).await;
+                }
+            },
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("the decrypted message must become the latest event");
     }
 
     #[async_test]
