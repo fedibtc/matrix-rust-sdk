@@ -279,6 +279,14 @@ The commit that adds this entry
 - **Change:** after missed updates, the task goes on. If they came from the event cache, the rooms that are listened to and have stored events get their latest event computed again; if they were about the room info, the invites do. The room list refreshes all its rooms. Missed updates of the send queue are not made up for: a room can keep showing a message as unsent, as its latest event.
 - **Drop when:** upstream handles missed updates in both places.
 
+### Latest event after a late room key
+
+The commit that adds this entry
+
+- **Why:** a room is listened to for its latest event once a sync mentions it. After a restart, the room key of a message can come without that. The message was then decrypted, but it didn't become the latest event, so the room list kept the room at its old place.
+- **Change:** a room is listened to as soon as one of its events is decrypted late. If the event is only in the store, before the loaded events, an update is sent for it too.
+- **Drop when:** upstream does the same.
+
 ### First pinned message after a late room key
 
 `d01b6baab`
