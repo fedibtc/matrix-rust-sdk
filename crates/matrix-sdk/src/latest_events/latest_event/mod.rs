@@ -116,29 +116,37 @@ impl LatestEvent {
 
         let current_event = self.current_value.get().await;
         // Restored from the store: the buffer above is empty after a restart.
-        let unsent_at = match &current_event {
-            LatestEventValue::LocalIsSending(value)
-            | LatestEventValue::LocalCannotBeSent(value) => Some(value.timestamp),
-            _ => None,
-        };
+        // The event cache doesn't know the unsent events, so it can't tell that
+        // one of them is gone. Only the send queue can. Ask it first: it lets
+        // the event cache know an event before it forgets it.
+        let is_restored_unsent = current_event.is_unsent();
+        let unsent_value =
+            if is_restored_unsent { self.load_unsent_value(&current_event).await } else { None };
         let (new_value, need_more_events) =
             Builder::new_remote(room_event_cache, current_event, own_user_id, power_levels).await;
 
         trace!(value = ?new_value, ?need_more_events, "Computed a remote `LatestEventValue`");
 
-        // The event cache doesn't know the unsent events, so it can't tell that
-        // one of them is gone. Only the send queue can. A newer event still
-        // takes its place.
-        if let Some(unsent_at) = unsent_at {
-            let is_newer = matches!(
-                &new_value,
-                Some(LatestEventValue::Remote(event))
-                    if event.timestamp().is_some_and(|timestamp| timestamp > unsent_at)
-            );
+        if is_restored_unsent {
+            let new_value = match unsent_value {
+                // Only a newer event takes the place of an unsent one.
+                Some(unsent_value)
+                    if !matches!(
+                        &new_value,
+                        Some(LatestEventValue::Remote(event))
+                            if event.timestamp() > unsent_value.timestamp()
+                    ) =>
+                {
+                    unsent_value
+                }
 
-            if !is_newer {
-                return need_more_events;
-            }
+                // If there is no unsent one anymore, don't compare the times:
+                // the clock of this device may be ahead of the server's.
+                _ => new_value.unwrap_or_default(),
+            };
+            self.update(new_value).await;
+
+            return need_more_events;
         }
 
         if let Some(new_value) = new_value {
@@ -146,6 +154,28 @@ impl LatestEvent {
         }
 
         need_more_events
+    }
+
+    /// Whether the value is an unsent event from before the last restart.
+    pub async fn is_restored_unsent(&self) -> bool {
+        self.buffer_of_values_for_local_events.is_empty()
+            && self.current_value.read().await.is_unsent()
+    }
+
+    /// Load the latest event that the send queue still has to send. If that
+    /// fails, it's `current_value`.
+    async fn load_unsent_value(
+        &self,
+        current_value: &LatestEventValue,
+    ) -> Option<LatestEventValue> {
+        let Some(room) = self.weak_room.get() else {
+            return Some(current_value.clone());
+        };
+
+        Builder::new_unsent(&room).await.unwrap_or_else(|error| {
+            warn!(room_id = ?room.room_id(), ?error, "Failed to load the unsent events");
+            Some(current_value.clone())
+        })
     }
 
     /// Update the inner latest event value, based on the send queue
@@ -157,6 +187,16 @@ impl LatestEvent {
         own_user_id: &UserId,
         power_levels: Option<&RoomPowerLevels>,
     ) {
+        // The buffer doesn't know an event from before the last restart, so
+        // the update can't be applied to it.
+        if self.is_restored_unsent().await
+            && !matches!(send_queue_update, RoomSendQueueUpdate::NewLocalEvent(_))
+        {
+            self.update_with_event_cache(room_event_cache, own_user_id, power_levels).await;
+
+            return;
+        }
+
         let current_event = self.current_value.get().await;
         let new_value = Builder::new_local(
             send_queue_update,
@@ -260,6 +300,21 @@ impl LatestEvent {
 
                 // If at least one is `None`, yes.
                 (_, LatestEventValue::None) | (LatestEventValue::None, _) => true,
+
+                // The same unsent event, no.
+                (
+                    LatestEventValue::LocalIsSending(previous),
+                    LatestEventValue::LocalIsSending(new),
+                )
+                | (
+                    LatestEventValue::LocalCannotBeSent(previous),
+                    LatestEventValue::LocalCannotBeSent(new),
+                ) if previous.timestamp == new.timestamp
+                    && previous.content.raw().0.json().get()
+                        == new.content.raw().0.json().get() =>
+                {
+                    false
+                }
 
                 // A new local latest event is created, or the local event
                 // cannot be sent, yes.

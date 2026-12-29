@@ -149,6 +149,12 @@ impl RoomLatestEventsWriteGuard {
         self.inner.per_thread.remove(thread_id);
     }
 
+    /// Whether the latest event of the room is an unsent event from before the
+    /// last restart.
+    pub async fn is_restored_unsent(&self) -> bool {
+        self.inner.for_the_room.is_restored_unsent().await
+    }
+
     /// Update the latest events for the room and its threads, based on the
     /// event cache data.
     pub async fn update_with_event_cache(&mut self) {
@@ -391,12 +397,12 @@ mod tests {
             store::{EventCacheStore, MemoryStore},
         },
         linked_chunk::{ChunkIdentifier, LinkedChunkId, Position, Update},
-        store::StoreConfig,
+        store::{ChildTransactionId, DependentQueuedRequestKind, QueueWedgeError, StoreConfig},
     };
     use matrix_sdk_test::{JoinedRoomBuilder, async_test, event_factory::EventFactory};
     use ruma::{
-        EventId, MilliSecondsSinceUnixEpoch, RoomId, event_id,
-        events::room::message::RoomMessageEventContent, room_id, user_id,
+        EventId, MilliSecondsSinceUnixEpoch, RoomId, TransactionId, event_id,
+        events::room::message::RoomMessageEventContent, room_id, uint, user_id,
     };
     use tokio::time::timeout;
 
@@ -404,7 +410,7 @@ mod tests {
     use crate::{
         Client, assert_let_timeout,
         event_cache::RoomEventCache,
-        latest_events::{LatestEventValue, local_room_message},
+        latest_events::{LatestEventValue, LocalLatestEventValue, local_room_message},
         room::WeakRoom,
         test_utils::mocks::{MatrixMockServer, RoomMessagesResponseTemplate},
     };
@@ -884,6 +890,26 @@ mod tests {
         }
     }
 
+    /// Put an event that couldn't be sent into the store of the send queue, as
+    /// if that had happened before a restart.
+    async fn queue_failed_event(client: &Client, room_id: &RoomId, event: &LocalLatestEventValue) {
+        let store = client.state_store();
+        let transaction_id = TransactionId::new();
+        let content = event.content.clone().into();
+        store
+            .save_send_queue_request(room_id, transaction_id.clone(), event.timestamp, content, 0)
+            .await
+            .unwrap();
+        store
+            .update_send_queue_request_status(
+                room_id,
+                &transaction_id,
+                Some(QueueWedgeError::GenericApiError { msg: "no".to_owned() }),
+            )
+            .await
+            .unwrap();
+    }
+
     /// A pagination that finds nothing says nothing about a message that
     /// couldn't be sent, and was restored after a restart.
     #[async_test]
@@ -892,13 +918,13 @@ mod tests {
         let server = MatrixMockServer::new().await;
         let client = server.client_builder().build().await;
 
+        let unsent = local_room_message("unsent");
+        queue_failed_event(&client, room_id, &unsent).await;
         client
             .base_client()
             .get_or_create_room(room_id, RoomState::Joined)
             .update_and_save_room_info(|mut info| {
-                info.set_latest_event(LatestEventValue::LocalCannotBeSent(local_room_message(
-                    "unsent",
-                )));
+                info.set_latest_event(LatestEventValue::LocalCannotBeSent(unsent));
                 (info, RoomInfoNotableUpdateReasons::LATEST_EVENT)
             })
             .await
@@ -920,6 +946,61 @@ mod tests {
         );
     }
 
+    /// Once its file is uploaded, a media event isn't queued itself for a
+    /// moment. It's still unsent then.
+    #[async_test]
+    async fn test_unsent_latest_event_is_kept_when_only_its_file_is_uploaded() {
+        let room_id = room_id!("!r0");
+        let f = EventFactory::new().room(room_id).sender(user_id!("@bob:example.org"));
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+
+        let unsent = local_room_message("a photo");
+        let old = MilliSecondsSinceUnixEpoch(uint!(1));
+        client
+            .state_store()
+            .save_dependent_queued_request(
+                room_id,
+                &TransactionId::new(),
+                ChildTransactionId::new(),
+                unsent.timestamp,
+                DependentQueuedRequestKind::FinishUpload {
+                    local_echo: RoomMessageEventContent::text_plain("a photo").into(),
+                    file_upload: TransactionId::new(),
+                    thumbnail_info: None,
+                    extra_content: None,
+                },
+            )
+            .await
+            .unwrap();
+        client
+            .base_client()
+            .get_or_create_room(room_id, RoomState::Joined)
+            .update_and_save_room_info(|mut info| {
+                info.set_latest_event(LatestEventValue::LocalIsSending(unsent));
+                (info, RoomInfoNotableUpdateReasons::LATEST_EVENT)
+            })
+            .await
+            .unwrap();
+
+        let weak_room = WeakRoom::new(client.downgrade(), room_id.to_owned());
+        let room_latest_events = RoomLatestEvents::new(weak_room, client.event_cache().unwrap());
+        server
+            .sync_room(
+                &client,
+                JoinedRoomBuilder::new(room_id).add_timeline_event(
+                    f.text_msg("hello").server_ts(old).event_id(event_id!("$old")),
+                ),
+            )
+            .await;
+        room_latest_events.write().await.update_with_event_cache().await;
+
+        assert_matches!(
+            room_latest_events.read().await.for_room().get().await,
+            LatestEventValue::LocalIsSending(_)
+        );
+    }
+
     /// The same, when the room has an older message: it doesn't take the place
     /// of the unsent one, and a newer one does.
     #[async_test]
@@ -932,6 +1013,7 @@ mod tests {
 
         let unsent = local_room_message("unsent");
         let unsent_at = u64::from(unsent.timestamp.get());
+        queue_failed_event(&client, room_id, &unsent).await;
         client
             .base_client()
             .get_or_create_room(room_id, RoomState::Joined)

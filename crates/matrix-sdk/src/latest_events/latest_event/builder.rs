@@ -45,7 +45,7 @@ use crate::{
     client::is_from_ignored_user,
     event_cache::{FEDI_SILENT_REL_TYPES, RFindMapOutcome, RoomEventCache},
     room::Invite,
-    send_queue::RoomSendQueueUpdate,
+    send_queue::{RoomSendQueueStorageError, RoomSendQueueUpdate, UnsentEvents},
 };
 
 /// A builder of [`LatestEventValue`]s.
@@ -204,6 +204,34 @@ impl Builder {
         }
 
         (current_value_must_be_erased.then(LatestEventValue::default), need_more_events)
+    }
+
+    /// Create a new [`LatestEventValue::LocalIsSending`] or
+    /// [`LatestEventValue::LocalCannotBeSent`] from what the send queue has
+    /// stored, if there is a suitable event.
+    pub async fn new_unsent(
+        room: &Room,
+    ) -> Result<Option<LatestEventValue>, RoomSendQueueStorageError> {
+        let UnsentEvents { events, is_wedged } = UnsentEvents::load(room).await?;
+
+        let latest = events
+            .into_iter()
+            .filter(|(_, content)| {
+                content.deserialize().is_ok_and(|content| {
+                    filter_any_message_like_event_content(content, None).is_break()
+                })
+            })
+            .max_by_key(|(created_at, _)| *created_at);
+
+        Ok(latest.map(|(timestamp, content)| {
+            let value = LocalLatestEventValue { timestamp, content };
+
+            if is_wedged {
+                LatestEventValue::LocalCannotBeSent(value)
+            } else {
+                LatestEventValue::LocalIsSending(value)
+            }
+        }))
     }
 
     pub async fn new_remote_for_invite(room: &Room) -> LatestEventValue {

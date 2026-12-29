@@ -271,6 +271,14 @@ The commit that adds this entry
 - **Change:** once a pagination has reached the start of the room, as the server knows it, a latest event that isn't among the room's events is erased. Before, a pagination that found nothing didn't recompute the latest event, and an event that can't be the latest one was enough to keep the old value. Only a pagination tells: without one, the server may still have the message, even if the stored events have no gap. A room that sync hasn't mentioned since the start isn't listened to: the app has to call `LatestEvents::listen_to_room` when it opens one.
 - **Drop when:** upstream erases such a latest event.
 
+### Unsent latest event after a restart
+
+The commit that adds this entry
+
+- **Why:** since the patch above, an unsent latest event that was restored after a restart was only replaced by an event with a later time. When the message had been sent and the clock of the device was ahead of the server's, the room list went on showing it as unsent.
+- **Change:** as long as the latest event is an unsent one from before the restart, looks up the last message that the send queue still has stored. A message that was cancelled while it was being sent doesn't count, an edited one counts with its new text. If there is one, that is the latest event, unless the room has a newer one. If there is none, the latest event is computed again from the room, whatever the times are. This happens when the value is restored, after an update of the event cache, and after an update of the send queue.
+- **Drop when:** upstream fills its buffer of local events from the send queue after a restart, or the patch above is dropped.
+
 ### Room list after missed updates
 
 The commit that adds this entry
