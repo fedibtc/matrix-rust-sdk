@@ -694,7 +694,7 @@ pub(crate) async fn compute_unread_counts<T>(
 /// The relations of Fedi's events that people don't read as messages: from a
 /// group tip marker to the tipped message, and from an update of an app in a
 /// chat to the app's message.
-const FEDI_SILENT_REL_TYPES: [&str; 2] = ["xyz.fedi.tip", "xyz.fedi.chatapp.update"];
+pub(crate) const FEDI_SILENT_REL_TYPES: [&str; 2] = ["xyz.fedi.tip", "xyz.fedi.chatapp.update"];
 
 /// Is the event worth marking a timeline as unread?
 fn marks_as_unread(event: &Raw<AnySyncTimelineEvent>, user_id: &UserId) -> bool {

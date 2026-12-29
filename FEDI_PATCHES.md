@@ -287,6 +287,14 @@ The commit that adds this entry
 - **Change:** a room is listened to as soon as one of its events is decrypted late. If the event is only in the store, before the loaded events, an update is sent for it too.
 - **Drop when:** upstream does the same.
 
+### Latest event that can't be decrypted
+
+The commit that adds this entry
+
+- **Why:** a message that can't be decrypted (yet) was not the latest event of its room. The room list kept the room at its old place with its old message, although something new had come.
+- **Change:** such an event is the latest one of its room, unless its relation, which is in the clear, says that it is an edit, a reaction or one of Fedi's silent events. Once it is decrypted, the latest event is updated, or given up if it can't be one, like the response to a poll. Summaries of threads still skip events that can't be decrypted.
+- **Drop when:** upstream lets apps choose this. It skips such events on purpose.
+
 ### First pinned message after a late room key
 
 `d01b6baab`

@@ -579,13 +579,14 @@ impl<'a> StateLockWriteGuard<'a, ThreadEventCacheState> {
                 .thread_linked_chunk()
                 .revents()
                 .find(|(_position, event)| {
-                    crate::latest_events::filter_timeline_event(
-                        event,
-                        None,
-                        &self.state.own_user_id,
-                        None,
-                    )
-                    .is_break()
+                    !crate::latest_events::is_encrypted(event)
+                        && crate::latest_events::filter_timeline_event(
+                            event,
+                            None,
+                            &self.state.own_user_id,
+                            None,
+                        )
+                        .is_break()
                 })
                 .and_then(|(_position, event)| event.event_id().map(ToOwned::to_owned));
 
