@@ -743,13 +743,8 @@ async fn compute_latest_events(
     for latest_event_queue_update in latest_event_queue_updates {
         match latest_event_queue_update {
             LatestEventQueueUpdate::RestoredValue { room_id } => {
-                // The room may have been back-paginated to its start before we
-                // listened to it, such as when it's opened right after a
-                // search. No other update will tell that the restored value
-                // isn't in the room anymore.
-                if !registered_rooms.event_cache.has_paginated_to_start(room_id).await {
-                    continue;
-                }
+                let has_paginated_to_start =
+                    registered_rooms.event_cache.has_paginated_to_start(room_id).await;
 
                 let ControlFlow::Break(mut room_latest_events) =
                     room_latest_events_write_guard(registered_rooms, room_id).await
@@ -757,7 +752,16 @@ async fn compute_latest_events(
                     continue;
                 };
 
-                room_latest_events.update_with_event_cache().await;
+                // The room may have been back-paginated to its start before we
+                // listened to it, such as when it's opened right after a
+                // search. No other update will tell that the restored value
+                // isn't in the room anymore.
+                //
+                // Likewise, an unsent event may have been sent or cancelled
+                // before we listened.
+                if has_paginated_to_start || room_latest_events.is_restored_unsent().await {
+                    room_latest_events.update_with_event_cache().await;
+                }
             }
 
             LatestEventQueueUpdate::EventCache { room_id } => {

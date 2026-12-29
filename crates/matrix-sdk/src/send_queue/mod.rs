@@ -413,6 +413,80 @@ impl SendQueue {
     }
 }
 
+/// The events that a room still has to send, as far as they are items of their
+/// own in a timeline.
+pub(crate) struct UnsentEvents {
+    /// The contents of the events, and when they were created.
+    pub events: Vec<(MilliSecondsSinceUnixEpoch, SerializableEventContent)>,
+
+    /// Whether a request has failed for good. It blocks all of them.
+    pub is_wedged: bool,
+}
+
+impl UnsentEvents {
+    /// Load the events from the store.
+    ///
+    /// Contrary to [`RoomSendQueue::subscribe`], this doesn't create the send
+    /// queue of the room, which would start to send them.
+    pub(crate) async fn load(room: &Room) -> Result<Self, RoomSendQueueStorageError> {
+        let store = room.client.state_store();
+
+        // Once its file is uploaded, a media event is only a dependent request
+        // for a moment. It's queued before that one is removed, so look at the
+        // dependent requests first.
+        let dependent_requests = store.load_dependent_queued_requests(room.room_id()).await?;
+        let requests = store.load_send_queue_requests(room.room_id()).await?;
+
+        let mut is_wedged = false;
+        let mut events = Vec::new();
+
+        'requests: for request in requests {
+            // A request that is being sent stays in the store when it's
+            // cancelled or edited, until the server has answered.
+            let mut edited_content = None;
+            for dependent in dependent_requests
+                .iter()
+                .filter(|dependent| dependent.parent_transaction_id == request.transaction_id)
+            {
+                match &dependent.kind {
+                    DependentQueuedRequestKind::RedactEvent
+                    | DependentQueuedRequestKind::RedactEventWithReason { .. } => continue 'requests,
+                    DependentQueuedRequestKind::EditEvent { new_content } => {
+                        edited_content = Some(new_content.clone());
+                    }
+                    _ => {}
+                }
+            }
+
+            is_wedged |= request.error.is_some();
+            if let QueuedRequestKind::Event { content, .. } = request.kind {
+                events.push((request.created_at, edited_content.unwrap_or(content)));
+            }
+        }
+
+        for request in dependent_requests {
+            let event = match request.kind {
+                DependentQueuedRequestKind::FinishUpload { local_echo, extra_content, .. } => {
+                    Some((local_echo, extra_content))
+                }
+                #[cfg(feature = "unstable-msc4274")]
+                DependentQueuedRequestKind::FinishGallery { local_echo, extra_content, .. } => {
+                    Some((local_echo, extra_content))
+                }
+                _ => None,
+            };
+            let Some((local_echo, extra_content)) = event else {
+                continue;
+            };
+            let content = SerializableEventContent::new(&(*local_echo).into())
+                .map_err(RoomSendQueueStorageError::JsonSerialization)?;
+            events.push((request.created_at, upload::merge_extra_content(content, extra_content)?));
+        }
+
+        Ok(Self { events, is_wedged })
+    }
+}
+
 /// Metadata about a thumbnail needed when pushing media uploads to the send
 /// queue.
 #[derive(Clone, Debug)]
