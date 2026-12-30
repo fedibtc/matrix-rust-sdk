@@ -41,6 +41,7 @@ use thiserror::Error;
 use tokio::sync::{
     Mutex as AsyncMutex, OwnedMutexGuard,
     mpsc::{Receiver, Sender},
+    oneshot,
 };
 use tracing::{Instrument, Level, Span, error, info, instrument, trace, warn};
 
@@ -355,6 +356,12 @@ impl SyncTaskSupervisor {
         (task, termination_sender)
     }
 
+    /// Spawn the two sync tasks, and wait until both listen to a request to
+    /// stop.
+    ///
+    /// The supervisor asks each of them to stop only once. If a task didn't
+    /// listen yet, it would miss the request, and the supervisor would wait for
+    /// it forever.
     async fn spawn_child_tasks(
         room_list_service: Arc<RoomListService>,
         encryption_sync_service: Arc<EncryptionSyncService>,
@@ -362,9 +369,12 @@ impl SyncTaskSupervisor {
         sender: Sender<TerminationReport>,
         parent_span: Span,
     ) -> (JoinHandle<()>, JoinHandle<()>) {
+        let (room_list_listens, room_list_ready) = oneshot::channel();
+        let (encryption_sync_listens, encryption_sync_ready) = oneshot::channel();
+
         // First, take care of the room list.
         let room_list_task = spawn(
-            Self::room_list_sync_task(room_list_service, sender.clone())
+            Self::room_list_sync_task(room_list_service, sender.clone(), room_list_listens)
                 .instrument(parent_span.clone()),
         );
 
@@ -374,9 +384,14 @@ impl SyncTaskSupervisor {
                 encryption_sync_service,
                 sender.clone(),
                 sync_permit_guard.acquire().await,
+                encryption_sync_listens,
             )
             .instrument(parent_span),
         );
+
+        // An error means that the task is gone, then there is nothing to stop.
+        let _ = room_list_ready.await;
+        let _ = encryption_sync_ready.await;
 
         (room_list_task, encryption_sync_task)
     }
@@ -385,8 +400,10 @@ impl SyncTaskSupervisor {
         encryption_sync: Arc<EncryptionSyncService>,
         sender: Sender<TerminationReport>,
         sync_permit_guard: OwnedMutexGuard<EncryptionSyncPermit>,
+        listens: oneshot::Sender<()>,
     ) {
         let encryption_sync_stream = encryption_sync.sync(sync_permit_guard);
+        let _ = listens.send(());
         let mut encryption_sync_stream = pin!(encryption_sync_stream);
 
         let termination_report = loop {
@@ -421,8 +438,10 @@ impl SyncTaskSupervisor {
     async fn room_list_sync_task(
         room_list_service: Arc<RoomListService>,
         sender: Sender<TerminationReport>,
+        listens: oneshot::Sender<()>,
     ) {
         let room_list_stream = room_list_service.sync();
+        let _ = listens.send(());
         let mut room_list_stream = pin!(room_list_stream);
 
         let termination_report = loop {

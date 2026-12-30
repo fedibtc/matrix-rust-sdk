@@ -214,6 +214,30 @@ async fn test_sync_service_state() -> anyhow::Result<()> {
 }
 
 #[async_test]
+async fn test_sync_service_stops_right_after_start() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+
+    let _guard =
+        setup_mocking_sliding_sync_server(&server, Default::default(), Default::default()).await;
+
+    let sync_service = SyncService::builder(client).build().await.unwrap();
+
+    // The second round is the start after a stop.
+    for _ in 0..2 {
+        sync_service.start().await;
+        // Nothing ran since the start, so the two syncs haven't begun yet.
+        tokio::time::timeout(Duration::from_secs(5), sync_service.stop())
+            .await
+            .expect("the sync service should stop");
+
+        assert_matches!(sync_service.state().get(), State::Idle);
+        assert!(!sync_service.is_supervisor_running().await);
+        assert!(sync_service.try_get_encryption_sync_permit().is_some());
+    }
+}
+
+#[async_test]
 async fn test_sync_service_client_sync_presence_is_used_by_both_syncs() -> anyhow::Result<()> {
     let server = MatrixMockServer::new().await;
     let client = server.client_builder().build().await;

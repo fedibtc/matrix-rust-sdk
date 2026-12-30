@@ -245,6 +245,12 @@ The commit that adds this entry
 - **Limit:** the sync waits for this request, for at most 10 seconds.
 - **Drop when:** Synapse sends the whole state after a join in all cases. Version 1.165.0 doesn't.
 
+### A stop right after the start ends the sync
+
+- **Why:** the sync service asks each of its two sync loops to stop once. If they hadn't begun, nobody heard that, and `SyncService::stop()` never returned. Whoever logs out or closes the app at that moment would wait forever.
+- **Change:** both loops listen as soon as their stream is made, and the supervisor only takes a stop once both listen.
+- **Drop when:** upstream's `stop()` returns right after `start()`. It doesn't yet at `cfcc75424`. The test is `test_sync_service_stops_right_after_start`.
+
 ## Event cache and timeline
 
 ### Callback for stored events
