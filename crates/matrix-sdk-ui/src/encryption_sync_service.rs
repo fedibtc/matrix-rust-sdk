@@ -231,12 +231,14 @@ impl EncryptionSyncService {
         &self,
         permit: OwnedMutexGuard<EncryptionSyncPermit>,
     ) -> impl Stream<Item = Result<(), Error>> + '_ {
+        // Not inside the stream, so that a `stop_sync()` is heard from now on,
+        // also before the stream is polled for the first time.
+        let sync = self.sliding_sync.sync();
+
         stream!({
             // Move the permit into the stream, so that it's held for as long as
             // the stream is alive.
             let _permit = permit;
-
-            let sync = self.sliding_sync.sync();
 
             let mut sync = pin!(sync);
 
