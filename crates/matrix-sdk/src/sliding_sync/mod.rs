@@ -1155,7 +1155,7 @@ mod tests {
     use matrix_sdk_test::{ALICE, User, async_test, event_factory::EventFactory};
     use ruma::{
         OwnedRoomId, assign,
-        events::{AnyToDeviceEvent, direct::DirectEvent, room::member::MembershipState},
+        events::{direct::DirectEvent, room::member::MembershipState},
         owned_room_id,
         presence::PresenceState,
         profile::{
@@ -2388,8 +2388,11 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "e2e-encryption")]
     #[async_test]
     async fn test_stopped_sync_ends_after_the_response_was_handled() -> Result<()> {
+        use ruma::events::AnyToDeviceEvent;
+
         let server = MockServer::start().await;
         let client = logged_in_client(Some(server.uri())).await;
         let sliding_sync = client
