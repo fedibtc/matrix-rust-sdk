@@ -13,6 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(feature = "e2e-encryption")]
+use std::time::Duration;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fmt,
@@ -25,6 +27,8 @@ use eyeball_im::{Vector, VectorDiff};
 use futures_util::Stream;
 #[cfg(all(feature = "e2e-encryption", feature = "unstable-msc4354"))]
 use matrix_sdk_common::executor::AbortOnDrop;
+#[cfg(feature = "e2e-encryption")]
+use matrix_sdk_common::sleep::sleep;
 use matrix_sdk_common::{cross_process_lock::CrossProcessLockConfig, timer};
 #[cfg(feature = "experimental-x509-identity-verification")]
 use matrix_sdk_crypto::x509::{RawX509Signer, RawX509Verifier};
@@ -497,7 +501,17 @@ impl BaseClient {
         #[cfg(feature = "unstable-msc4354")]
         let room_keys_stream = olm_machine.store().room_keys_received_stream();
 
-        *self.olm_machine.write().await = Some(olm_machine);
+        // Some callers hold on to the machine while they wait for the server,
+        // and read it once more before they are done. In the queue of the lock,
+        // that second read would wait for us, and we for the first one.
+        let mut guard = loop {
+            if let Ok(guard) = self.olm_machine.try_write() {
+                break guard;
+            }
+            sleep(Duration::from_millis(10)).await;
+        };
+        *guard = Some(olm_machine);
+        drop(guard);
 
         // Retry pending encrypted sticky events as this machine receives room
         // keys; the task bound to the previous machine, if any, is dropped.

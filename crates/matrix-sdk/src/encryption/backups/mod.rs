@@ -29,7 +29,7 @@ use matrix_sdk_base::crypto::types::events::room::encrypted::EncryptedEvent;
 use matrix_sdk_base::crypto::{
     OlmMachine, RoomKeyImportResult,
     backups::MegolmV1BackupKey,
-    store::types::BackupDecryptionKey,
+    store::types::{BackupDecryptionKey, BackupKeys},
     types::{RoomKeyBackupInfo, requests::KeysBackupRequest},
 };
 #[cfg(feature = "experimental-push-secrets")]
@@ -481,13 +481,18 @@ impl Backups {
         })
     }
 
-    /// Download all room keys for a certain room from the server-side key
-    /// backup.
-    pub async fn download_room_keys_for_room(&self, room_id: &RoomId) -> Result<(), Error> {
+    /// Doesn't hold on to the machine, as the callers ask the server next.
+    async fn load_backup_keys(&self) -> Result<BackupKeys, Error> {
         let olm_machine = self.client.olm_machine().await;
         let olm_machine = olm_machine.as_ref().ok_or(Error::NoOlmMachine)?;
 
-        let backup_keys = olm_machine.store().load_backup_keys().await?;
+        Ok(olm_machine.store().load_backup_keys().await?)
+    }
+
+    /// Download all room keys for a certain room from the server-side key
+    /// backup.
+    pub async fn download_room_keys_for_room(&self, room_id: &RoomId) -> Result<(), Error> {
+        let backup_keys = self.load_backup_keys().await?;
 
         if let Some(decryption_key) = backup_keys.decryption_key
             && let Some(version) = backup_keys.backup_version
@@ -503,6 +508,8 @@ impl Backups {
                 RoomKeyBackup::new(response.sessions),
             )]));
 
+            let olm_machine = self.client.olm_machine().await;
+            let olm_machine = olm_machine.as_ref().ok_or(Error::NoOlmMachine)?;
             self.handle_downloaded_room_keys(response, decryption_key, &version, olm_machine)
                 .await?;
         }
@@ -520,10 +527,7 @@ impl Backups {
         room_id: &RoomId,
         session_id: &str,
     ) -> Result<bool, Error> {
-        let olm_machine = self.client.olm_machine().await;
-        let olm_machine = olm_machine.as_ref().ok_or(Error::NoOlmMachine)?;
-
-        let backup_keys = olm_machine.store().load_backup_keys().await?;
+        let backup_keys = self.load_backup_keys().await?;
 
         if let Some(decryption_key) = backup_keys.decryption_key {
             if let Some(version) = backup_keys.backup_version {
@@ -544,6 +548,8 @@ impl Backups {
                     )])),
                 )]));
 
+                let olm_machine = self.client.olm_machine().await;
+                let olm_machine = olm_machine.as_ref().ok_or(Error::NoOlmMachine)?;
                 self.handle_downloaded_room_keys(response, decryption_key, &version, olm_machine)
                     .await?;
 

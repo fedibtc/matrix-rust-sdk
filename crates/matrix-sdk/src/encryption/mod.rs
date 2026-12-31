@@ -705,14 +705,16 @@ impl Client {
     ) -> Result<()> {
         let _lock = self.locks().key_claim_lock.lock().await;
 
-        if let Some((request_id, request)) = self
+        // Don't hold on to the machine during the request.
+        let missing_sessions = self
             .olm_machine()
             .await
             .as_ref()
             .ok_or(Error::NoOlmMachine)?
             .get_missing_sessions(users)
-            .await?
-        {
+            .await?;
+
+        if let Some((request_id, request)) = missing_sessions {
             let response = self.send(request).await?;
             self.mark_request_as_sent(&request_id, &response).await?;
         }
@@ -1533,14 +1535,15 @@ impl Encryption {
     /// # anyhow::Ok(()) };
     /// ```
     pub async fn request_user_identity(&self, user_id: &UserId) -> Result<Option<UserIdentity>> {
-        let olm = self.client.olm_machine().await;
-        let Some(olm) = olm.as_ref() else { return Ok(None) };
-
-        let (request_id, request) = olm.query_keys_for_users(iter::once(user_id));
+        // Don't hold on to the machine during the request.
+        let (request_id, request) = {
+            let olm = self.client.olm_machine().await;
+            let Some(olm) = olm.as_ref() else { return Ok(None) };
+            olm.query_keys_for_users(iter::once(user_id))
+        };
         self.client.keys_query(&request_id, request.device_keys).await?;
 
-        let identity = olm.get_identity(user_id, None).await?;
-        Ok(identity.map(|i| UserIdentity::new(self.client.clone(), i)))
+        Ok(self.get_user_identity(user_id).await?)
     }
 
     /// Returns a stream of device updates, allowing users to listen for
@@ -1783,13 +1786,16 @@ impl Encryption {
     /// Query the user's own device keys, if, and only if, we didn't have their
     /// identity in the first place.
     async fn ensure_initial_key_query(&self) -> Result<()> {
-        let olm_machine = self.client.olm_machine().await;
-        let olm_machine = olm_machine.as_ref().ok_or(Error::NoOlmMachine)?;
+        // Don't hold on to the machine during the request.
+        let (user_id, request_id, request) = {
+            let olm_machine = self.client.olm_machine().await;
+            let olm_machine = olm_machine.as_ref().ok_or(Error::NoOlmMachine)?;
+            let user_id = olm_machine.user_id();
+            let (request_id, request) = olm_machine.query_keys_for_users([user_id]);
+            (user_id.to_owned(), request_id, request)
+        };
 
-        let user_id = olm_machine.user_id();
-
-        if self.client.encryption().get_user_identity(user_id).await?.is_none() {
-            let (request_id, request) = olm_machine.query_keys_for_users([olm_machine.user_id()]);
+        if self.get_user_identity(&user_id).await?.is_none() {
             self.client.keys_query(&request_id, request.device_keys).await?;
         }
 
@@ -2566,7 +2572,10 @@ mod tests {
         user_id,
     };
     use serde_json::json;
-    use tokio::time::sleep;
+    use tokio::{
+        sync::Notify,
+        time::{sleep, timeout},
+    };
     use wiremock::{
         Mock, MockServer, Request, ResponseTemplate,
         matchers::{header, method, path_regex},
@@ -2579,7 +2588,8 @@ mod tests {
             DuplicateOneTimeKeyErrorMessage, OAuthCrossSigningResetInfo, VerificationState,
         },
         test_utils::{
-            client::mock_matrix_session, logged_in_client, no_retry_test_client, set_client_session,
+            client::mock_matrix_session, logged_in_client, mocks::MatrixMockServer,
+            no_retry_test_client, set_client_session,
         },
     };
 
@@ -2641,6 +2651,85 @@ mod tests {
 
         assert_eq!(*handled.lock(), [(1, true, 2), (2, false, 1)]);
         assert!(store.queued_to_device_events().await.unwrap().is_empty());
+    }
+
+    /// Reopens the stores of Alice while she waits for an answer to a request
+    /// that `start` sends to the given endpoint.
+    async fn check_reopen_during_request<F: Future + Send + 'static>(
+        endpoint: &str,
+        answer: serde_json::Value,
+        start: impl FnOnce(Client, Client) -> F,
+    ) where
+        F::Output: Send,
+    {
+        let server = MatrixMockServer::new().await;
+        server.mock_crypto_endpoints_preset().await;
+        let (alice, bob) = server.set_up_alice_and_bob_for_encryption().await;
+
+        let answered = Arc::new(AtomicBool::new(false));
+        let requested = Arc::new(Notify::new());
+        Mock::given(method("POST"))
+            .and(path_regex(format!("^/_matrix/client/.*/keys/{endpoint}$")))
+            .respond_with({
+                let requested = requested.clone();
+                move |_: &Request| {
+                    requested.notify_one();
+                    ResponseTemplate::new(200)
+                        .set_body_json(&answer)
+                        .set_delay(Duration::from_millis(500))
+                }
+            })
+            .with_priority(1)
+            .mount(server.server())
+            .await;
+
+        let task = tokio::spawn({
+            let answered = answered.clone();
+            let request = start(alice.clone(), bob);
+            async move {
+                request.await;
+                answered.store(true, Ordering::SeqCst);
+            }
+        });
+        requested.notified().await;
+        assert!(answered.load(Ordering::SeqCst).not());
+
+        let limit = Duration::from_secs(10);
+        alice.pause().await.unwrap();
+        timeout(limit, alice.reopen()).await.expect("reopening hangs").unwrap();
+        timeout(limit, task).await.expect("the request hangs").unwrap();
+    }
+
+    #[async_test]
+    async fn test_reopen_during_keys_query() {
+        let answer = json!({ "device_keys": {} });
+        check_reopen_during_request("query", answer, |alice, bob| async move {
+            let _ = alice.encryption().request_user_identity(bob.user_id().unwrap()).await;
+        })
+        .await;
+    }
+
+    #[async_test]
+    async fn test_reopen_during_keys_claim() {
+        let answer = json!({ "one_time_keys": {} });
+        check_reopen_during_request("claim", answer, |alice, bob| async move {
+            let _ = alice.claim_one_time_keys([bob.user_id().unwrap()].into_iter()).await;
+        })
+        .await;
+    }
+
+    /// This still holds on to the machine during the request.
+    #[async_test]
+    async fn test_reopen_while_machine_is_in_use() {
+        let answer = json!({ "device_keys": {} });
+        check_reopen_during_request("query", answer, |alice, bob| async move {
+            let olm_machine = alice.olm_machine().await;
+            let user_id = bob.user_id().unwrap();
+            let (id, request) =
+                olm_machine.as_ref().unwrap().query_keys_for_users([user_id].into_iter());
+            let _ = alice.keys_query(&id, request.device_keys).await;
+        })
+        .await;
     }
 
     #[async_test]
