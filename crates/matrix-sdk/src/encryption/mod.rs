@@ -1154,6 +1154,14 @@ impl Encryption {
         self.client.inner.e2ee.encryption_settings
     }
 
+    /// Whether another process received to-device events for this one, for
+    /// [`Self::handle_queued_to_device_events()`].
+    pub async fn has_queued_to_device_events(&self) -> Result<bool> {
+        let olm = self.client.olm_machine().await;
+        let store = olm.as_ref().ok_or(Error::NoOlmMachine)?.store();
+        Ok(!store.queued_to_device_events().await?.is_empty())
+    }
+
     /// Run the event handlers for the to-device events that another process
     /// received for this one, oldest first.
     ///
