@@ -36,7 +36,7 @@ use strass::assert_let;
 use tokio::{spawn, time::sleep};
 use tracing::{debug, error, warn};
 
-use crate::helpers::{TestClientBuilder, wait_for_room, wait_until_some};
+use crate::helpers::{SyncTokenAwareClient, TestClientBuilder, wait_for_room, wait_until_some};
 
 #[tokio::test]
 async fn test_empty_room_decline_invite() -> Result<()> {
@@ -154,59 +154,26 @@ async fn test_empty_room_accept_invite() -> Result<()> {
 
 #[tokio::test]
 async fn test_event_with_context() -> Result<()> {
-    let bob = TestClientBuilder::new("bob").use_sqlite().build().await?;
-
-    // Spawn sync for bob.
-    let b = bob.clone();
-    spawn(async move {
-        let bob = b;
-        loop {
-            if let Err(err) = bob.sync(Default::default()).await {
-                error!("bob sync error: {err}");
-            }
-        }
-    });
-
-    let alice = TestClientBuilder::new("alice").use_sqlite().build().await?;
-
-    // Spawn sync for alice too.
-    let a = alice.clone();
-    spawn(async move {
-        let alice = a;
-        loop {
-            if let Err(err) = alice.sync(Default::default()).await {
-                error!("alice sync error: {err}");
-            }
-        }
-    });
+    let bob = SyncTokenAwareClient::new(TestClientBuilder::new("bob").use_sqlite().build().await?);
+    let alice =
+        SyncTokenAwareClient::new(TestClientBuilder::new("alice").use_sqlite().build().await?);
 
     // alice creates a room and invites bob.
-    let room_id = alice
+    let alice_room = alice
         .create_room(assign!(CreateRoomRequest::new(), {
             invite: vec![bob.user_id().unwrap().to_owned()],
             is_direct: true,
         }))
-        .await?
-        .room_id()
-        .to_owned();
-
-    let alice_room = wait_for_room(&alice, &room_id).await;
+        .await?;
 
     // Bob joins it.
-    let mut bob_joined = false;
-    for i in 1..=5 {
-        if let Some(room) = bob.get_room(&room_id) {
-            room.join().await?;
-            bob_joined = true;
-            break;
-        }
-        sleep(Duration::from_millis(500 * i)).await;
-    }
-    anyhow::ensure!(bob_joined, "bob couldn't join after ~8 seconds");
-
-    assert_eq!(alice_room.state(), RoomState::Joined);
+    bob.sync_once().await?;
+    let room = bob.get_room(alice_room.room_id()).expect("bob should be invited to the room");
+    room.join().await?;
 
     alice_room.enable_encryption().await?;
+    alice.sync_once().await?;
+    assert_eq!(alice_room.state(), RoomState::Joined);
 
     for i in 0..10 {
         alice_room.send(RoomMessageEventContent::text_plain(i.to_string())).await?;
@@ -220,7 +187,8 @@ async fn test_event_with_context() -> Result<()> {
         alice_room.send(RoomMessageEventContent::text_plain((i + 10).to_string())).await?;
     }
 
-    let room = bob.get_room(alice_room.room_id()).expect("bob has joined the room");
+    // Bob gets the room keys, without which he couldn't read the messages below.
+    bob.sync_once().await?;
 
     {
         // First /context query: only the target event, no context around it.
