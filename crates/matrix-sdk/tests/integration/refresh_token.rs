@@ -957,6 +957,76 @@ async fn test_refresh_token_handled_multi_success() {
 }
 
 #[async_test]
+async fn test_refresh_token_paused() {
+    let (builder, server) = test_client_builder_with_server().await;
+    let client = builder
+        .request_config(RequestConfig::new().disable_retry())
+        .server_versions([MatrixVersion::V1_3])
+        .handle_refresh_tokens()
+        .build()
+        .await
+        .unwrap();
+    let auth = client.matrix_auth();
+    auth.restore_session(session(), RoomLoadSettings::default()).await.unwrap();
+
+    Mock::given(method("POST"))
+        .and(path("/_matrix/client/v3/refresh"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(&*test_json::REFRESH_TOKEN)
+                .set_delay(Duration::from_millis(500)),
+        )
+        .expect(1)
+        .named("`POST /refresh`")
+        .mount(&server)
+        .await;
+
+    for wrong_token in ["1234", "5678"] {
+        Mock::given(method("GET"))
+            .and(path("/_matrix/client/v3/account/whoami"))
+            .and(header(http::header::AUTHORIZATION, format!("Bearer {wrong_token}")))
+            .respond_with(
+                ResponseTemplate::new(401).set_body_json(&*test_json::UNKNOWN_TOKEN_SOFT_LOGOUT),
+            )
+            .mount(&server)
+            .await;
+    }
+
+    Mock::given(method("GET"))
+        .and(path("/_matrix/client/v3/account/whoami"))
+        .and(header(http::header::AUTHORIZATION, "Bearer 9012"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&*test_json::WHOAMI))
+        .expect(1)
+        .named("`GET /whoami` token of the other process")
+        .mount(&server)
+        .await;
+
+    // The pause waits for a refresh that is under way.
+    let refresh = spawn({
+        let auth = auth.clone();
+        async move { auth.refresh_access_token().await }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let pause = auth.pause_token_refresh().await;
+    assert_eq!(client.access_token().as_deref(), Some("5678"));
+    refresh.await.unwrap().unwrap();
+
+    // A request that needs a refresh waits for the end of the pause, and then uses
+    // the tokens that came meanwhile.
+    let mut whoami = spawn({
+        let client = client.clone();
+        async move { client.whoami().await }
+    });
+    tokio::time::timeout(Duration::from_millis(500), &mut whoami).await.unwrap_err();
+    client.set_session_tokens(SessionTokens {
+        access_token: "9012".to_owned(),
+        refresh_token: Some("efgh".to_owned()),
+    });
+    drop(pause);
+    whoami.await.unwrap().unwrap();
+}
+
+#[async_test]
 async fn test_refresh_token_handled_multi_failure() {
     let (builder, server) = test_client_builder_with_server().await;
     let client = builder
