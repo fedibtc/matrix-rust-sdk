@@ -68,8 +68,8 @@ use vodozemac::{Curve25519PublicKey, megolm::SessionOrdering};
 
 use self::types::{
     Changes, CrossSigningKeyExport, DeviceChanges, DeviceUpdates, IdentityChanges, IdentityUpdates,
-    PendingChanges, RoomKeyInfo, RoomKeyWithheldInfo, RoomPendingKeyBundleDetails,
-    UserKeyQueryResult,
+    PendingChanges, QueuedToDeviceEvent, RoomKeyInfo, RoomKeyWithheldInfo,
+    RoomPendingKeyBundleDetails, UserKeyQueryResult,
 };
 use crate::{
     CrossSigningStatus, DecryptionSettings, OwnUserIdentityData, RoomKeyImportResult,
@@ -747,6 +747,32 @@ impl Store {
 
     pub(crate) async fn save_changes(&self, changes: Changes) -> Result<()> {
         self.inner.store.save_changes(changes).await
+    }
+
+    /// The to-device events that another process stored for the application,
+    /// oldest first.
+    ///
+    /// See [`OlmMachineBuilder::with_to_device_queue`].
+    ///
+    /// [`OlmMachineBuilder::with_to_device_queue`]: crate::OlmMachineBuilder::with_to_device_queue
+    pub async fn queued_to_device_events(&self) -> Result<Vec<QueuedToDeviceEvent>> {
+        let stored = self.get_custom_value(QueuedToDeviceEvent::STORE_KEY).await?;
+        Ok(QueuedToDeviceEvent::deserialize_queue(stored.as_deref())?)
+    }
+
+    /// Remove the oldest of the [`Self::queued_to_device_events`].
+    ///
+    /// This must not run at the same time as anything that adds or removes such
+    /// an event.
+    pub async fn remove_oldest_queued_to_device_event(&self) -> Result<()> {
+        let mut queue = self.queued_to_device_events().await?;
+
+        if queue.len() <= 1 {
+            self.remove_custom_value(QueuedToDeviceEvent::STORE_KEY).await
+        } else {
+            queue.remove(0);
+            self.set_custom_value(QueuedToDeviceEvent::STORE_KEY, serde_json::to_vec(&queue)?).await
+        }
     }
 
     /// Given an `InboundGroupSession` which we have just received, see if we

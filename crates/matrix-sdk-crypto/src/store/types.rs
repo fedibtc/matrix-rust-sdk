@@ -22,10 +22,12 @@ use std::{
     time::Duration,
 };
 
+use matrix_sdk_common::deserialized_responses::{EncryptionInfo, ProcessedToDeviceEvent};
 use rand::Rng;
 use ruma::{
     MilliSecondsSinceUnixEpoch, OwnedDeviceId, OwnedRoomId, OwnedUserId,
-    events::secret::request::SecretName,
+    events::{AnyToDeviceEvent, secret::request::SecretName},
+    serde::Raw,
 };
 use serde::{Deserialize, Serialize};
 use vodozemac::{Curve25519PublicKey, base64_encode};
@@ -43,6 +45,7 @@ use crate::{
     types::{
         EventEncryptionAlgorithm,
         events::{
+            ToDeviceEvents,
             room_key_bundle::RoomKeyBundleContent,
             room_key_withheld::{RoomKeyWithheldContent, RoomKeyWithheldEvent},
         },
@@ -100,6 +103,68 @@ pub struct Changes {
     /// Updates to the list of rooms where we have recently accepted invites
     /// (and should now accept a key bundle, if one arrives soon).
     pub rooms_pending_key_bundle: HashMap<OwnedRoomId, Option<RoomPendingKeyBundleDetails>>,
+
+    /// To-device events to add at the end of the queue.
+    pub queued_to_device_events: Vec<QueuedToDeviceEvent>,
+}
+
+/// A to-device event that the application still has to handle, because it was
+/// received by an [`OlmMachine`] that only stores it.
+///
+/// See [`OlmMachineBuilder::with_to_device_queue`].
+///
+/// [`OlmMachine`]: crate::OlmMachine
+/// [`OlmMachineBuilder::with_to_device_queue`]: crate::OlmMachineBuilder::with_to_device_queue
+#[derive(Clone, Serialize, Deserialize)]
+pub struct QueuedToDeviceEvent {
+    /// The event, decrypted if it was encrypted.
+    pub event: Raw<AnyToDeviceEvent>,
+    /// The encryption info, if the event was encrypted.
+    pub encryption_info: Option<EncryptionInfo>,
+}
+
+impl QueuedToDeviceEvent {
+    /// The key of the queue among the custom values of a store.
+    pub const STORE_KEY: &str = "queued_to_device_events";
+
+    /// Returns `None` if the event couldn't be decrypted or is of a type that
+    /// the [`OlmMachine`](crate::OlmMachine) handles itself.
+    pub(crate) fn new(processed: &ProcessedToDeviceEvent) -> Option<Self> {
+        let (event, encryption_info) = match processed {
+            ProcessedToDeviceEvent::Decrypted { raw, encryption_info } => {
+                (raw, Some(encryption_info.clone()))
+            }
+            ProcessedToDeviceEvent::PlainText(raw) => (raw, None),
+            ProcessedToDeviceEvent::UnableToDecrypt { .. } | ProcessedToDeviceEvent::Invalid(_) => {
+                return None;
+            }
+        };
+
+        matches!(event.deserialize_as(), Ok(ToDeviceEvents::Custom(_)))
+            .then(|| Self { event: event.clone(), encryption_info })
+    }
+
+    /// Read the stored queue.
+    pub fn deserialize_queue(stored: Option<&[u8]>) -> serde_json::Result<Vec<Self>> {
+        stored.map_or_else(|| Ok(Vec::new()), serde_json::from_slice)
+    }
+
+    /// Add events at the end of the stored queue.
+    pub fn append_to_queue(
+        stored: Option<&[u8]>,
+        events: Vec<Self>,
+    ) -> serde_json::Result<Vec<u8>> {
+        let mut queue = Self::deserialize_queue(stored)?;
+        queue.extend(events);
+        serde_json::to_vec(&queue)
+    }
+}
+
+#[cfg(not(tarpaulin_include))]
+impl std::fmt::Debug for QueuedToDeviceEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QueuedToDeviceEvent").finish_non_exhaustive()
+    }
 }
 
 /// A secret that was received via an `m.secret.send` or
@@ -181,6 +246,7 @@ impl Changes {
             && self.secrets.is_empty()
             && self.next_batch_token.is_none()
             && self.received_room_key_bundles.is_empty()
+            && self.queued_to_device_events.is_empty()
     }
 }
 

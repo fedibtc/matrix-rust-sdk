@@ -243,6 +243,11 @@ pub(crate) struct ClientLocks {
     #[cfg(feature = "e2e-encryption")]
     pub(crate) backup_modify_lock: Mutex<()>,
 
+    /// Lock ensuring that each queued to-device event is handled and removed
+    /// only once.
+    #[cfg(feature = "e2e-encryption")]
+    pub(crate) to_device_queue_lock: Mutex<()>,
+
     /// Lock ensuring that only one method at a time checks whether a backup
     /// exists and creates one if it doesn't.
     ///
@@ -980,6 +985,17 @@ impl Client {
     /// Returns `None` if the client has not been logged in.
     pub fn session_tokens(&self) -> Option<SessionTokens> {
         self.auth_ctx().session_tokens()
+    }
+
+    /// Replace the tokens of this session by newer ones that another process
+    /// got from the server.
+    ///
+    /// The user and the device stay the same. This neither sends a
+    /// [`SessionChange`] nor calls the save session callback.
+    ///
+    /// Use [`Client::restore_session`] if the client has no session yet.
+    pub fn set_session_tokens(&self, tokens: SessionTokens) {
+        self.auth_ctx().set_session_tokens(tokens);
     }
 
     /// Access the authentication API used to log in this client.

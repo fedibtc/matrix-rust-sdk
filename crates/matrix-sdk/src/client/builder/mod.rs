@@ -136,6 +136,8 @@ pub struct ClientBuilder {
     #[cfg(feature = "e2e-encryption")]
     cross_signing_secret_sharing_enabled: bool,
     #[cfg(feature = "e2e-encryption")]
+    to_device_queue_enabled: bool,
+    #[cfg(feature = "e2e-encryption")]
     enable_share_history_on_invite: bool,
     enable_automatic_back_pagination: bool,
     enable_event_cache: bool,
@@ -180,6 +182,8 @@ impl ClientBuilder {
             },
             #[cfg(feature = "e2e-encryption")]
             cross_signing_secret_sharing_enabled: true,
+            #[cfg(feature = "e2e-encryption")]
+            to_device_queue_enabled: false,
             #[cfg(feature = "e2e-encryption")]
             enable_share_history_on_invite: true,
             enable_automatic_back_pagination: false,
@@ -586,6 +590,24 @@ impl ClientBuilder {
         self
     }
 
+    /// Configure whether the [`Client`] should also put the to-device events
+    /// that the SDK doesn't handle itself into a queue in the crypto store.
+    ///
+    /// Enable this in a process that syncs on behalf of the application, like
+    /// a notification extension, and that doesn't handle these events. The
+    /// server sends each of them only once, so without this they would be lost.
+    /// The application has to call
+    /// [`Encryption::handle_queued_to_device_events()`] afterwards.
+    ///
+    /// Disabled (`false`) by default.
+    ///
+    /// [`Encryption::handle_queued_to_device_events()`]: crate::encryption::Encryption::handle_queued_to_device_events
+    #[cfg(feature = "e2e-encryption")]
+    pub fn with_to_device_queue(mut self, enabled: bool) -> Self {
+        self.to_device_queue_enabled = enabled;
+        self
+    }
+
     /// Whether to enable the experimental support for sending and receiving
     /// encrypted room history on invite, per [MSC4268].
     ///
@@ -712,6 +734,7 @@ impl ClientBuilder {
                 client.decryption_settings = self.decryption_settings;
                 client.cross_signing_secret_sharing_enabled =
                     self.cross_signing_secret_sharing_enabled;
+                client.to_device_queue_enabled = self.to_device_queue_enabled;
             }
 
             #[cfg(feature = "experimental-x509-identity-verification")]

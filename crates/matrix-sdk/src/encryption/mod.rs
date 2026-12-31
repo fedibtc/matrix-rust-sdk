@@ -45,7 +45,7 @@ use matrix_sdk_base::{
         CrossSigningBootstrapRequests, OlmMachine,
         store::{
             LockableCryptoStore, SecretImportError,
-            types::{RoomKeyBundleInfo, RoomKeyInfo},
+            types::{QueuedToDeviceEvent, RoomKeyBundleInfo, RoomKeyInfo},
         },
         types::{
             SecretsBundle, SignedKey,
@@ -57,7 +57,9 @@ use matrix_sdk_base::{
     sleep::sleep,
     timeout::timeout,
 };
-use matrix_sdk_common::{executor::spawn, locks::Mutex as StdMutex};
+use matrix_sdk_common::{
+    deserialized_responses::ProcessedToDeviceEvent, executor::spawn, locks::Mutex as StdMutex,
+};
 use ruma::{
     DeviceId, MilliSecondsSinceUnixEpoch, OwnedDeviceId, OwnedUserId, TransactionId, UserId,
     api::{
@@ -1148,6 +1150,42 @@ impl Encryption {
     /// Returns the current encryption settings for this client.
     pub(crate) fn settings(&self) -> EncryptionSettings {
         self.client.inner.e2ee.encryption_settings
+    }
+
+    /// Run the event handlers for the to-device events that another process
+    /// received for this one, oldest first.
+    ///
+    /// See [`ClientBuilder::with_to_device_queue`]. Call this after that process
+    /// closed the store and before syncing, or these events are handled after
+    /// newer ones.
+    ///
+    /// An event is removed once its handlers have ended. So if this process is
+    /// killed before that, the event is handled again.
+    ///
+    /// [`ClientBuilder::with_to_device_queue`]: crate::ClientBuilder::with_to_device_queue
+    pub async fn handle_queued_to_device_events(&self) -> Result<()> {
+        let _guard = self.client.locks().to_device_queue_lock.lock().await;
+
+        // Handlers may need the `OlmMachine`, so don't hold on to it.
+        let store = {
+            let olm = self.client.olm_machine().await;
+            olm.as_ref().ok_or(Error::NoOlmMachine)?.store().clone()
+        };
+
+        for QueuedToDeviceEvent { event, encryption_info } in store.queued_to_device_events().await?
+        {
+            let event = match encryption_info {
+                Some(encryption_info) => {
+                    ProcessedToDeviceEvent::Decrypted { raw: event, encryption_info }
+                }
+                None => ProcessedToDeviceEvent::PlainText(event),
+            };
+
+            self.client.handle_sync_to_device_events(&[event]).await?;
+            store.remove_oldest_queued_to_device_event().await?;
+        }
+
+        Ok(())
     }
 
     /// Get the public ed25519 key of our own device. This is usually what is
@@ -2515,13 +2553,16 @@ mod tests {
     };
 
     use futures_util::future::join;
+    use matrix_sdk_base::crypto::store::types::QueuedToDeviceEvent;
+    use matrix_sdk_common::{deserialized_responses::EncryptionInfo, locks::Mutex as StdMutex};
     use matrix_sdk_test::{
         DEFAULT_TEST_ROOM_ID, JoinedRoomBuilder, SyncResponseBuilder, async_test,
         event_factory::EventFactory,
     };
     use ruma::{
         event_id,
-        events::{reaction::ReactionEventContent, relation::Annotation},
+        events::{AnyToDeviceEvent, reaction::ReactionEventContent, relation::Annotation},
+        serde::Raw,
         user_id,
     };
     use serde_json::json;
@@ -2532,7 +2573,7 @@ mod tests {
     };
 
     use crate::{
-        Client, assert_next_matches_with_timeout,
+        Client, SessionTokens, assert_next_matches_with_timeout,
         config::RequestConfig,
         encryption::{
             DuplicateOneTimeKeyErrorMessage, OAuthCrossSigningResetInfo, VerificationState,
@@ -2541,6 +2582,82 @@ mod tests {
             client::mock_matrix_session, logged_in_client, no_retry_test_client, set_client_session,
         },
     };
+
+    #[async_test]
+    async fn test_handle_queued_to_device_events() {
+        let client = logged_in_client(None).await;
+        let queue = json!([
+            {
+                "event": {
+                    "type": "org.example.custom",
+                    "sender": "@alice:example.org",
+                    "content": { "nonce": 1 },
+                },
+                "encryption_info": {
+                    "sender": "@alice:example.org",
+                    "sender_device": "ALICE",
+                    "algorithm_info": {
+                        "OlmV1Curve25519AesSha2": { "curve25519_public_key_base64": "abc" },
+                    },
+                    "verification_state": "Verified",
+                },
+            },
+            {
+                "event": {
+                    "type": "org.example.custom",
+                    "sender": "@bob:example.org",
+                    "content": { "nonce": 2 },
+                },
+                "encryption_info": null,
+            },
+        ]);
+        let store = client.olm_machine().await.as_ref().unwrap().store().clone();
+        store
+            .set_custom_value(QueuedToDeviceEvent::STORE_KEY, serde_json::to_vec(&queue).unwrap())
+            .await
+            .unwrap();
+
+        let handled = Arc::new(StdMutex::new(Vec::new()));
+        client.add_event_handler({
+            let handled = handled.clone();
+            let store = store.clone();
+            move |event: Raw<AnyToDeviceEvent>, info: Option<EncryptionInfo>| async move {
+                // The event is still in the store while we handle it.
+                let queued = store.queued_to_device_events().await.unwrap().len();
+                let content: serde_json::Value = event.get_field("content").unwrap().unwrap();
+                handled.lock().push((content["nonce"].as_u64().unwrap(), info.is_some(), queued));
+            }
+        });
+
+        // Two calls at the same time don't handle an event twice.
+        let encryption = client.encryption();
+        let (first, second) = join(
+            encryption.handle_queued_to_device_events(),
+            encryption.handle_queued_to_device_events(),
+        )
+        .await;
+        first.unwrap();
+        second.unwrap();
+
+        assert_eq!(*handled.lock(), [(1, true, 2), (2, false, 1)]);
+        assert!(store.queued_to_device_events().await.unwrap().is_empty());
+    }
+
+    #[async_test]
+    async fn test_set_session_tokens_of_live_client() {
+        let client = logged_in_client(None).await;
+        let mut changes = client.subscribe_to_session_changes();
+
+        client.set_session_tokens(SessionTokens {
+            access_token: "new".to_owned(),
+            refresh_token: Some("new_refresh".to_owned()),
+        });
+
+        assert_eq!(client.access_token().as_deref(), Some("new"));
+        let tokens = client.session_tokens().unwrap();
+        assert_eq!(tokens.refresh_token.as_deref(), Some("new_refresh"));
+        assert!(changes.try_recv().is_err());
+    }
 
     /// Mocks the key endpoints. The first key upload takes a while.
     async fn mock_slow_keys_upload(server: &MockServer) {
