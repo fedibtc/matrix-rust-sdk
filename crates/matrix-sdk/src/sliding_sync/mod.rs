@@ -2397,6 +2397,7 @@ mod tests {
             .with_to_device_extension(
                 assign!(http::request::ToDevice::default(), { enabled: Some(true) }),
             )
+            .with_e2ee_extension(assign!(http::request::E2EE::default(), { enabled: Some(true) }))
             .build()
             .await?;
 
