@@ -36,6 +36,7 @@ use ruma::{
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use tokio::sync::OwnedRwLockWriteGuard;
 use tracing::{debug, error, info, instrument};
 
 use crate::{
@@ -53,6 +54,13 @@ pub use self::login_builder::LoginBuilder;
 #[cfg(feature = "sso-login")]
 pub use self::login_builder::SsoLoginBuilder;
 use super::SessionTokens;
+
+/// Keeps a client from refreshing its tokens until it is dropped, see
+/// [`MatrixAuth::pause_token_refresh()`].
+#[derive(Debug)]
+pub struct TokenRefreshPause {
+    _guard: OwnedRwLockWriteGuard<()>,
+}
 
 /// A high-level API to interact with the native Matrix authentication API.
 ///
@@ -596,6 +604,14 @@ impl MatrixAuth {
             return refresh_token_lock.lock().await.clone();
         };
 
+        let access_token = self.client.access_token();
+        let _not_paused = self.client.auth_ctx().refresh_pause.read().await;
+        if self.client.access_token() != access_token {
+            // The new tokens came during the pause.
+            *guard = Ok(());
+            return Ok(());
+        }
+
         match self.refresh_or_reauthenticate().await {
             Ok(session_tokens) => {
                 *guard = Ok(());
@@ -622,6 +638,18 @@ impl MatrixAuth {
                 fail!(guard, error);
             }
         }
+    }
+
+    /// Wait for the end of a token refresh that is under way, and start no other
+    /// one until the returned guard is dropped.
+    ///
+    /// This is for handing the session over to another process, which may
+    /// refresh the tokens itself. Give this client the newest ones with
+    /// [`Client::set_session_tokens()`] before dropping the guard: a refresh
+    /// that was held back then uses them instead of asking for others.
+    pub async fn pause_token_refresh(&self) -> TokenRefreshPause {
+        let refresh_pause = self.client.auth_ctx().refresh_pause.clone();
+        TokenRefreshPause { _guard: refresh_pause.write_owned().await }
     }
 
     async fn refresh_or_reauthenticate(&self) -> Result<SessionTokens, RefreshTokenError> {

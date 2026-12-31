@@ -19,7 +19,7 @@ use std::{fmt, future::Future, pin::Pin, result::Result as StdResult, sync::Arc}
 use matrix_sdk_base::{SessionMeta, locks::Mutex};
 use ruma::api::client::session::login;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex as AsyncMutex, OnceCell, broadcast};
+use tokio::sync::{Mutex as AsyncMutex, OnceCell, RwLock as AsyncRwLock, broadcast};
 
 pub mod matrix;
 pub mod oauth;
@@ -103,6 +103,10 @@ pub(crate) struct AuthCtx {
     /// Lock making sure we're only doing one token refresh at a time.
     refresh_token_lock: Arc<AsyncMutex<Result<(), RefreshTokenError>>>,
 
+    /// Read during a refresh with the native Matrix authentication API, written
+    /// by [`MatrixAuth::pause_token_refresh()`].
+    refresh_pause: Arc<AsyncRwLock<()>>,
+
     /// Session change publisher. Allows the subscriber to handle changes to the
     /// session such as logging out when the access token is invalid or
     /// persisting updates to the access/refresh tokens.
@@ -144,6 +148,7 @@ impl AuthCtx {
         Self {
             handle_refresh_tokens,
             refresh_token_lock: Arc::new(AsyncMutex::new(Ok(()))),
+            refresh_pause: Default::default(),
             session_change_sender: broadcast::Sender::new(1),
             auth_data: OnceCell::default(),
             tokens: OnceCell::default(),
