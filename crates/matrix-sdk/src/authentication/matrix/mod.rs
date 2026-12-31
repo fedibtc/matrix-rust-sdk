@@ -18,6 +18,7 @@
 
 use std::{borrow::Cow, fmt, future::Future};
 
+use futures_util::future::join;
 use matrix_sdk_base::{SessionMeta, store::RoomLoadSettings};
 use ruma::{
     api::{
@@ -605,14 +606,24 @@ impl MatrixAuth {
         };
 
         let access_token = self.client.access_token();
-        let _not_paused = self.client.auth_ctx().refresh_pause.read().await;
-        if self.client.access_token() != access_token {
-            // The new tokens came during the pause.
-            *guard = Ok(());
-            return Ok(());
-        }
+        let auth_ctx = self.client.auth_ctx();
+        let (_not_paused, result) = loop {
+            // Before the lock, so as to miss no notification.
+            let pause_wanted = auth_ctx.refresh_pause_wanted.notified();
+            let not_paused = auth_ctx.refresh_pause.read().await;
+            if self.client.access_token() != access_token {
+                // The new tokens came during a pause.
+                *guard = Ok(());
+                return Ok(());
+            }
+            tokio::select! {
+                biased;
+                result = self.refresh_or_reauthenticate() => break (not_paused, result),
+                () = pause_wanted => {}
+            }
+        };
 
-        match self.refresh_or_reauthenticate().await {
+        match result {
             Ok(session_tokens) => {
                 *guard = Ok(());
 
@@ -640,16 +651,24 @@ impl MatrixAuth {
         }
     }
 
-    /// Wait for the end of a token refresh that is under way, and start no other
-    /// one until the returned guard is dropped.
+    /// Start no token refresh until the returned guard is dropped. One that is
+    /// under way is interrupted, and starts again afterwards: the server can
+    /// take long to answer, and the current tokens stay valid until new ones
+    /// are used.
     ///
     /// This is for handing the session over to another process, which may
     /// refresh the tokens itself. Give this client the newest ones with
     /// [`Client::set_session_tokens()`] before dropping the guard: a refresh
     /// that was held back then uses them instead of asking for others.
     pub async fn pause_token_refresh(&self) -> TokenRefreshPause {
-        let refresh_pause = self.client.auth_ctx().refresh_pause.clone();
-        TokenRefreshPause { _guard: refresh_pause.write_owned().await }
+        let auth_ctx = self.client.auth_ctx();
+        // `join` polls the lock first, so that an interrupted refresh queues
+        // for it behind us.
+        let (guard, ()) = join(auth_ctx.refresh_pause.clone().write_owned(), async {
+            auth_ctx.refresh_pause_wanted.notify_waiters();
+        })
+        .await;
+        TokenRefreshPause { _guard: guard }
     }
 
     async fn refresh_or_reauthenticate(&self) -> Result<SessionTokens, RefreshTokenError> {
