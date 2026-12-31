@@ -667,6 +667,7 @@ impl TimelineEvent {
                                     // but we don't carry this information
                                     // around.
                                     unsigned_encryption_info: None,
+                                    message_index: None,
                                 },
                                 None,
                                 max_timestamp,
@@ -1084,17 +1085,24 @@ pub struct DecryptedRoomEvent {
     /// Will be `None` if no bundled event was encrypted.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unsigned_encryption_info: Option<BTreeMap<UnsignedEventLocation, UnsignedDecryptionResult>>,
+
+    /// The index of the message in its Megolm session, or None if the event was
+    /// stored before we collected this data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_index: Option<u32>,
 }
 
 #[cfg(not(tarpaulin_include))]
 impl fmt::Debug for DecryptedRoomEvent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let DecryptedRoomEvent { event, encryption_info, unsigned_encryption_info } = self;
+        let DecryptedRoomEvent { event, encryption_info, unsigned_encryption_info, message_index } =
+            self;
 
         f.debug_struct("DecryptedRoomEvent")
             .field("event", &DebugRawEvent(event))
             .field("encryption_info", encryption_info)
             .maybe_field("unsigned_encryption_info", unsigned_encryption_info)
+            .maybe_field("message_index", message_index)
             .finish()
     }
 }
@@ -1420,6 +1428,7 @@ impl From<SyncTimelineEventDeserializationHelperV0> for TimelineEvent {
                     event: event.cast_unchecked(),
                     encryption_info,
                     unsigned_encryption_info,
+                    message_index: None,
                 })
             }
 
@@ -1681,6 +1690,7 @@ mod tests {
                 },
                 verification_state: VerificationState::Verified,
             }),
+            message_index: None,
             unsigned_encryption_info: Some(BTreeMap::from([(
                 UnsignedEventLocation::RelationsReplace,
                 UnsignedDecryptionResult::UnableToDecrypt(UnableToDecryptInfo {
@@ -2069,6 +2079,7 @@ mod tests {
                 },
                 verification_state: VerificationState::Verified,
             }),
+            message_index: Some(7),
             unsigned_encryption_info: Some(BTreeMap::from([(
                 UnsignedEventLocation::RelationsThreadLatestEvent,
                 UnsignedDecryptionResult::UnableToDecrypt(UnableToDecryptInfo {

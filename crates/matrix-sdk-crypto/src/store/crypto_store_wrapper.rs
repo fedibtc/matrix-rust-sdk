@@ -9,7 +9,7 @@ use futures_core::Stream;
 use futures_util::StreamExt;
 use matrix_sdk_common::cross_process_lock::{CrossProcessLock, CrossProcessLockConfig};
 use ruma::{DeviceId, OwnedDeviceId, OwnedUserId, UserId};
-use tokio::sync::{Mutex, broadcast};
+use tokio::sync::{Mutex, broadcast, watch};
 use tokio_stream::wrappers::{BroadcastStream, errors::BroadcastStreamRecvError};
 use tracing::{debug, trace, warn};
 
@@ -73,6 +73,9 @@ pub(crate) struct CryptoStoreWrapper {
     /// The sender side of a broadcast channel which sends out information about
     /// historic room key bundles we have received.
     historic_room_key_bundles_broadcaster: broadcast::Sender<RoomKeyBundleInfo>,
+
+    /// Notified after the account, Olm sessions or devices were stored.
+    olm_changes_sender: watch::Sender<()>,
 }
 
 impl CryptoStoreWrapper {
@@ -97,7 +100,16 @@ impl CryptoStoreWrapper {
             secrets_broadcaster,
             identities_broadcaster,
             historic_room_key_bundles_broadcaster,
+            olm_changes_sender: watch::Sender::new(()),
         }
+    }
+
+    pub(super) fn notify_olm_changes(&self) {
+        self.olm_changes_sender.send_replace(());
+    }
+
+    pub(super) fn olm_changes(&self) -> watch::Receiver<()> {
+        self.olm_changes_sender.subscribe()
     }
 
     /// Save the set of changes to the store.
@@ -238,6 +250,8 @@ impl CryptoStoreWrapper {
         let mut other_sessions = changes.sessions.to_owned();
         other_sessions.retain(|session| !locked_sessions.contains_key(&session.sender_key()));
 
+        let has_olm_changes = !changes.sessions.is_empty() || !changes.devices.is_empty();
+
         self.store.save_changes(changes).await?;
 
         for (mut sessions, new_sessions) in locked_sessions.into_values() {
@@ -250,6 +264,10 @@ impl CryptoStoreWrapper {
 
         for session in other_sessions {
             self.sessions.add(session).await;
+        }
+
+        if has_olm_changes {
+            self.notify_olm_changes();
         }
 
         // The cached sessions contain a copy of our device keys.
