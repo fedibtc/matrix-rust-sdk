@@ -2582,7 +2582,12 @@ impl OlmMachine {
         #[cfg(feature = "experimental-encrypted-state-events")]
         self.verify_packed_state_key(&event, &decrypted_event)?;
 
-        Ok(DecryptedRoomEvent { event: decrypted_event, encryption_info, unsigned_encryption_info })
+        Ok(DecryptedRoomEvent {
+            event: decrypted_event,
+            encryption_info,
+            unsigned_encryption_info,
+            message_index: Some(content.message_index()),
+        })
     }
 
     /// If the passed event is a state event, verify its outer packed state key

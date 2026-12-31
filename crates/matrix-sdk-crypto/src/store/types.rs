@@ -28,7 +28,11 @@ use ruma::{
     events::secret::request::SecretName,
 };
 use serde::{Deserialize, Serialize};
-use vodozemac::{Curve25519PublicKey, base64_encode};
+use serde_json::value::RawValue;
+use vodozemac::{
+    Curve25519PublicKey, base64_encode,
+    olm::{AccountPickle, IdentityKeys, SessionPickle},
+};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use super::{DehydrationError, GossipRequest};
@@ -48,6 +52,113 @@ use crate::{
         },
     },
 };
+
+/// What decrypts to-device messages, see [`Store::olm_copy`].
+///
+/// [`Store::olm_copy`]: super::Store::olm_copy
+#[allow(missing_debug_implementations)]
+pub struct OlmCopy {
+    /// A `vodozemac::olm::AccountPickle` as JSON, without `signing_key` and
+    /// the fallback key before the current one.
+    pub account: Zeroizing<String>,
+    /// The public keys of the account.
+    pub identity_keys: IdentityKeys,
+    /// Up to where the to-device messages were processed.
+    pub next_batch_token: Option<String>,
+    /// By the Curve25519 key of each device, the device if we know it, and its
+    /// Olm sessions, the one used last first. Each is a
+    /// `vodozemac::olm::SessionPickle` as JSON, without the key of our own
+    /// chain, which reads what we send, older chains and skipped messages.
+    pub sessions: Vec<(Curve25519PublicKey, Option<DeviceData>, Vec<Zeroizing<String>>)>,
+}
+
+/// Only what decrypts new messages: fields added to the pickle stay out too.
+pub(super) fn decrypting_keys(account: &AccountPickle) -> serde_json::Result<Zeroizing<String>> {
+    #[derive(Serialize, Deserialize)]
+    struct Kept<'a> {
+        #[serde(borrow)]
+        diffie_hellman_key: &'a RawValue,
+        #[serde(borrow)]
+        one_time_keys: &'a RawValue,
+        #[serde(borrow)]
+        fallback_keys: FallbackKeys<'a>,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct FallbackKeys<'a> {
+        key_id: u64,
+        #[serde(borrow)]
+        fallback_key: Option<&'a RawValue>,
+        #[serde(skip_deserializing)]
+        previous_fallback_key: (),
+    }
+
+    let all = Zeroizing::new(serde_json::to_string(account)?);
+    Ok(Zeroizing::new(serde_json::to_string(&serde_json::from_str::<Kept<'_>>(&all)?)?))
+}
+
+/// As [`decrypting_keys`]. The ratchet needs the root key and our ratchet key
+/// for the other side's next chain.
+pub(super) fn decrypting_session(session: &SessionPickle) -> serde_json::Result<Zeroizing<String>> {
+    #[derive(Serialize, Deserialize)]
+    struct Kept<'a> {
+        #[serde(borrow)]
+        session_keys: &'a RawValue,
+        #[serde(borrow)]
+        sending_ratchet: Sending<'a>,
+        #[serde(borrow)]
+        receiving_chains: Inner<Vec<Chain<'a>>>,
+        #[serde(borrow)]
+        config: &'a RawValue,
+    }
+
+    #[derive(Default, Serialize, Deserialize)]
+    struct Inner<T> {
+        inner: T,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct Sending<'a> {
+        r#type: &'a str,
+        /// Only until we answer the other side's chain. It makes our next one.
+        #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+        root_key: Option<NoKey>,
+        #[serde(borrow, default, skip_serializing_if = "Option::is_none")]
+        ratchet_key: Option<&'a RawValue>,
+        /// Only from then on.
+        #[serde(borrow, default, skip_serializing_if = "Option::is_none")]
+        active_ratchet: Option<&'a RawValue>,
+        #[serde(skip_deserializing)]
+        symmetric_key_ratchet: NoKey,
+    }
+
+    /// Zeros in place of a root key or a chain.
+    #[derive(Default, Serialize)]
+    struct NoKey {
+        key: [u8; 32],
+        index: u64,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct Chain<'a> {
+        #[serde(borrow)]
+        ratchet_key: &'a RawValue,
+        #[serde(borrow)]
+        hkdf_ratchet: &'a RawValue,
+        #[serde(skip_deserializing)]
+        skipped_message_keys: Inner<[(); 0]>,
+    }
+
+    let all = Zeroizing::new(serde_json::to_string(session)?);
+    let mut kept = serde_json::from_str::<Kept<'_>>(&all)?;
+    if kept.sending_ratchet.active_ratchet.is_none() {
+        kept.sending_ratchet.root_key = Some(NoKey::default());
+    }
+    // The last one is the newest.
+    let chains = &mut kept.receiving_chains.inner;
+    chains.drain(..chains.len().saturating_sub(1));
+    Ok(Zeroizing::new(serde_json::to_string(&kept)?))
+}
 
 /// Aggregated changes to be saved in the database.
 ///
