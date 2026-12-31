@@ -1081,8 +1081,10 @@ impl RoomSendQueue {
                         // we'll get the actual underlying error.
                         crate::Error::ConcurrentRequestFailed => true,
 
-                        // As of 2024-06-27, all other error types are considered unrecoverable.
-                        _ => false,
+                        // As of 2024-06-27, all other error types are considered unrecoverable,
+                        // unless the queue was disabled meanwhile: `Client::pause` does so before
+                        // it closes the stores, and `err` can come from that.
+                        _ => !locally_enabled.load(Ordering::SeqCst),
                     };
 
                     if is_recoverable {
