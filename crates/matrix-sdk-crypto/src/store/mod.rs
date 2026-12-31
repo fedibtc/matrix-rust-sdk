@@ -42,7 +42,6 @@
 //! [`CryptoStore`]: trait.Cryptostore.html
 
 use std::{
-    cmp::Reverse,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt::Debug,
     ops::Deref,
@@ -61,7 +60,7 @@ use ruma::{
 };
 use serde::{Serialize, de::DeserializeOwned};
 use thiserror::Error;
-use tokio::sync::{Mutex, Notify, OwnedRwLockWriteGuard, RwLock, watch};
+use tokio::sync::{Mutex, Notify, OwnedRwLockWriteGuard, RwLock};
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 use tracing::{info, instrument, trace, warn};
 use types::{RoomKeyBundleInfo, StoredRoomKeyBundleData};
@@ -69,7 +68,7 @@ use vodozemac::{Curve25519PublicKey, megolm::SessionOrdering};
 
 use self::types::{
     Changes, CrossSigningKeyExport, DeviceChanges, DeviceUpdates, IdentityChanges, IdentityUpdates,
-    OlmCopy, PendingChanges, RoomKeyInfo, RoomKeyWithheldInfo, RoomPendingKeyBundleDetails,
+    PendingChanges, RoomKeyInfo, RoomKeyWithheldInfo, RoomPendingKeyBundleDetails,
     UserKeyQueryResult,
 };
 use crate::{
@@ -541,7 +540,6 @@ impl StoreTransaction {
         // Make the cache coherent with the database.
         if let Some(account) = account {
             *self.cache.account.lock().await = Some(account);
-            self.store.inner.store.notify_olm_changes();
         }
 
         Ok(())
@@ -749,73 +747,6 @@ impl Store {
 
     pub(crate) async fn save_changes(&self, changes: Changes) -> Result<()> {
         self.inner.store.save_changes(changes).await
-    }
-
-    /// Copy what decrypts to-device messages from the devices of these users,
-    /// and from devices with these Curve25519 keys, whether we know them or
-    /// not.
-    ///
-    /// The account, the Olm sessions and the token are from the same moment: no
-    /// sync can be processed in between.
-    pub async fn olm_copy(
-        &self,
-        users: &[OwnedUserId],
-        sender_keys: &[Curve25519PublicKey],
-    ) -> Result<OlmCopy> {
-        let mut devices = Vec::new();
-
-        for user_id in users {
-            for device in self.get_device_data_for_user(user_id).await?.into_values() {
-                if let Some(sender_key) = device.curve25519_key() {
-                    devices.push((sender_key, Some(device)));
-                }
-            }
-        }
-
-        for sender_key in sender_keys {
-            if !devices.iter().any(|(known, _)| known == sender_key) {
-                devices.push((*sender_key, None));
-            }
-        }
-
-        // Read them from the database before a sync would have to wait for us.
-        for (sender_key, _) in &devices {
-            self.get_sessions(&sender_key.to_base64()).await?;
-        }
-
-        let cache = self.cache().await?;
-        let account = cache.account().await?;
-        let next_batch_token = self.next_batch_token().await?;
-        let mut sessions = Vec::with_capacity(devices.len());
-
-        for (sender_key, device) in devices {
-            let mut pickles = Vec::new();
-
-            if let Some(list) = self.get_sessions(&sender_key.to_base64()).await? {
-                for session in list.lock().await.iter() {
-                    pickles.push(session.pickle().await);
-                }
-            }
-
-            pickles.sort_by_key(|session| Reverse(session.last_use_time));
-            let pickles = pickles.iter().map(|session| types::decrypting_session(&session.pickle));
-            sessions.push((sender_key, device, pickles.collect::<Result<_, _>>()?));
-        }
-
-        Ok(OlmCopy {
-            identity_keys: *account.identity_keys,
-            account: types::decrypting_keys(&account.pickle().pickle)?,
-            next_batch_token,
-            sessions,
-        })
-    }
-
-    /// Notifies of each time that the account, Olm sessions or devices were
-    /// stored, as the first message of a device can come before we know it.
-    ///
-    /// For room keys there is [`Store::room_keys_received_stream`].
-    pub fn olm_changes(&self) -> watch::Receiver<()> {
-        self.inner.store.olm_changes()
     }
 
     /// Given an `InboundGroupSession` which we have just received, see if we
@@ -2125,23 +2056,13 @@ mod tests {
     };
     use serde_json::json;
     use strass::assert_let;
-    use vodozemac::{
-        Ed25519Keypair,
-        megolm::SessionKey,
-        olm::{OlmMessage, Session, SessionConfig},
-    };
+    use vodozemac::{Ed25519Keypair, megolm::SessionKey};
 
     use crate::{
-        Account, DecryptionSettings, DeviceData, OlmMachine, TrustRequirement,
-        machine::test_helpers::{
-            get_machine_pair, get_machine_pair_with_session,
-            send_and_receive_encrypted_to_device_test_helper,
-        },
+        Account, OlmMachine,
+        machine::test_helpers::get_machine_pair,
         olm::{InboundGroupSession, SenderData},
-        store::types::{
-            Changes, DehydratedDeviceKey, DeviceChanges, RoomKeyWithheldEntry,
-            StoredRoomKeyBundleData, decrypting_session,
-        },
+        store::types::{DehydratedDeviceKey, RoomKeyWithheldEntry, StoredRoomKeyBundleData},
         types::{
             EventEncryptionAlgorithm,
             events::{
@@ -2150,131 +2071,6 @@ mod tests {
             },
         },
     };
-
-    #[async_test]
-    async fn test_olm_copy_reads_what_later_syncs_need() {
-        let (alice, bob) =
-            get_machine_pair_with_session(user_id!("@a:s.co"), user_id!("@b:s.co"), false).await;
-        let mut changes = bob.store().olm_changes();
-
-        // Alice's first message makes an Olm session of Bob's.
-        send_and_receive_encrypted_to_device_test_helper(
-            &alice,
-            &bob,
-            "m.test",
-            &json!({}),
-            &DecryptionSettings { sender_device_trust_requirement: TrustRequirement::Untrusted },
-        )
-        .await;
-        assert!(changes.has_changed().unwrap());
-        changes.borrow_and_update();
-
-        let copy = bob.store().olm_copy(&[alice.user_id().to_owned()], &[]).await.unwrap();
-        let account = bob.store().cache().await.unwrap().account().await.unwrap().pickle().pickle;
-        let mut account = json!(account);
-        account.as_object_mut().unwrap().remove("signing_key").unwrap();
-        assert_eq!(serde_json::from_str::<serde_json::Value>(&copy.account).unwrap(), account);
-        assert_eq!(copy.identity_keys, bob.identity_keys());
-        assert_eq!(copy.next_batch_token, bob.store().next_batch_token().await.unwrap());
-        let [(key, device, sessions)] = copy.sessions.as_slice() else { panic!("one device") };
-        assert_eq!(*key, alice.identity_keys().curve25519);
-        assert_eq!(device.as_ref().unwrap().device_id(), alice.device_id());
-        assert_eq!(sessions.len(), 1);
-
-        // It can be too early to know the device.
-        let copy = bob.store().olm_copy(&[], &[*key]).await.unwrap();
-        let [(_, None, sessions)] = copy.sessions.as_slice() else { panic!("one session") };
-        assert_eq!(sessions.len(), 1);
-
-        // It waits for a sync that is being processed.
-        let transaction = bob.store().transaction().await;
-        let users = [alice.user_id().to_owned()];
-        let mut waiting = pin!(bob.store().olm_copy(&users, &[]));
-        assert!(futures_util::poll!(&mut waiting).is_pending());
-        drop(transaction);
-        waiting.await.unwrap();
-
-        // Reading is no change.
-        assert!(!changes.has_changed().unwrap());
-
-        // The first message of a device can come before we know the device.
-        let device = DeviceData::from_account(&Account::new(alice.user_id()));
-        let devices = DeviceChanges { new: vec![device], ..Default::default() };
-        bob.store().save_changes(Changes { devices, ..Default::default() }).await.unwrap();
-        assert!(changes.has_changed().unwrap());
-    }
-
-    #[test]
-    fn test_decrypting_keys_leave_out_what_reads_old_messages() {
-        let mut account = vodozemac::olm::Account::new();
-        account.generate_one_time_keys(1);
-        account.generate_fallback_key();
-        account.generate_fallback_key();
-        let all = json!(account.pickle());
-        assert!(!all["fallback_keys"]["previous_fallback_key"].is_null());
-
-        let kept = crate::store::types::decrypting_keys(&account.pickle()).unwrap();
-        let kept: serde_json::Value = serde_json::from_str(&kept).unwrap();
-        assert_eq!(
-            kept,
-            json!({
-                "diffie_hellman_key": all["diffie_hellman_key"],
-                "one_time_keys": all["one_time_keys"],
-                "fallback_keys": {
-                    "key_id": all["fallback_keys"]["key_id"],
-                    "fallback_key": all["fallback_keys"]["fallback_key"],
-                    "previous_fallback_key": null,
-                },
-            })
-        );
-    }
-
-    #[test]
-    fn test_decrypting_session_only_reads_what_is_new() {
-        let kept = |session: &Session| {
-            let kept = decrypting_session(&session.pickle()).unwrap();
-            Session::from_pickle(serde_json::from_str(&kept).unwrap())
-        };
-        let (alice, mut bob) = (vodozemac::olm::Account::new(), vodozemac::olm::Account::new());
-        bob.generate_one_time_keys(1);
-        let config = SessionConfig::version_1();
-        let one_time_key = *bob.one_time_keys().values().next().unwrap();
-        let mut theirs =
-            alice.create_outbound_session(config, bob.curve25519_key(), one_time_key).unwrap();
-        let OlmMessage::PreKey(first) = theirs.encrypt("first").unwrap() else { panic!() };
-        let skipped = theirs.encrypt("skipped").unwrap();
-        let read = theirs.encrypt("read").unwrap();
-        let mut ours =
-            bob.create_inbound_session(config, alice.curve25519_key(), &first).unwrap().session;
-        ours.decrypt(&read).unwrap();
-
-        // On their chain, before we answered.
-        let next = theirs.encrypt("next").unwrap();
-        let mut copy = kept(&ours);
-        assert!(copy.decrypt(&read).is_err());
-        assert!(copy.decrypt(&skipped).is_err());
-        assert_eq!(copy.decrypt(&next).unwrap(), b"next");
-        // It has no key to answer with.
-        let answer = copy.encrypt("not from us").unwrap();
-        assert!(theirs.decrypt(&answer).is_err());
-
-        // After our answer, on that chain and on their next one.
-        ours.decrypt(&next).unwrap();
-        let answer = ours.encrypt("answer").unwrap();
-        let same_chain = theirs.encrypt("same chain").unwrap();
-        assert_eq!(kept(&ours).decrypt(&same_chain).unwrap(), b"same chain");
-        let forged = kept(&ours).encrypt("not from us").unwrap();
-        assert!(theirs.decrypt(&forged).is_err());
-        theirs.decrypt(&answer).unwrap();
-        let next_chain = theirs.encrypt("next chain").unwrap();
-        assert_eq!(kept(&ours).decrypt(&next_chain).unwrap(), b"next chain");
-
-        // Of two chains it keeps the last.
-        ours.decrypt(&next_chain).unwrap();
-        assert!(kept(&ours).decrypt(&same_chain).is_err());
-        let last = theirs.encrypt("last").unwrap();
-        assert_eq!(kept(&ours).decrypt(&last).unwrap(), b"last");
-    }
 
     #[async_test]
     async fn test_merge_received_group_session() {

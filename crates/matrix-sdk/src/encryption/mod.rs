@@ -43,10 +43,9 @@ use matrix_sdk_base::{
     cross_process_lock::{AcquireCrossProcessLockFn, CrossProcessLock, CrossProcessLockError},
     crypto::{
         CrossSigningBootstrapRequests, OlmMachine,
-        olm::InboundGroupSession,
         store::{
             LockableCryptoStore, SecretImportError,
-            types::{OlmCopy, RoomKeyBundleInfo, RoomKeyInfo},
+            types::{RoomKeyBundleInfo, RoomKeyInfo},
         },
         types::{
             SecretsBundle, SignedKey,
@@ -60,8 +59,7 @@ use matrix_sdk_base::{
 };
 use matrix_sdk_common::{executor::spawn, locks::Mutex as StdMutex};
 use ruma::{
-    DeviceId, MilliSecondsSinceUnixEpoch, OwnedDeviceId, OwnedUserId, RoomId, TransactionId,
-    UserId,
+    DeviceId, MilliSecondsSinceUnixEpoch, OwnedDeviceId, OwnedUserId, TransactionId, UserId,
     api::{
         client::{
             keys::{
@@ -90,7 +88,7 @@ use ruma::{
 };
 use serde::{Deserialize, de::Error as _};
 use tasks::BundleReceiverTask;
-use tokio::sync::{Mutex, RwLockReadGuard, watch};
+use tokio::sync::{Mutex, RwLockReadGuard};
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 use tracing::{Instrument, Span, debug, error, instrument, warn};
 use url::Url;
@@ -1883,7 +1881,7 @@ impl Encryption {
         &self,
         path: PathBuf,
         passphrase: &str,
-        predicate: impl FnMut(&InboundGroupSession) -> bool,
+        predicate: impl FnMut(&matrix_sdk_base::crypto::olm::InboundGroupSession) -> bool,
     ) -> Result<()> {
         let olm = self.client.olm_machine().await;
         let olm = olm.as_ref().ok_or(Error::NoOlmMachine)?;
@@ -2002,35 +2000,6 @@ impl Encryption {
         let olm = olm.as_ref()?;
 
         Some(olm.store().room_keys_received_stream())
-    }
-
-    /// Copy what decrypts to-device messages from these users and devices, see
-    /// [`Store::olm_copy`](matrix_sdk_base::crypto::store::Store::olm_copy).
-    pub async fn olm_copy(
-        &self,
-        users: &[OwnedUserId],
-        sender_keys: &[Curve25519PublicKey],
-    ) -> Result<OlmCopy> {
-        let olm = self.client.olm_machine().await;
-        let store = olm.as_ref().ok_or(Error::NoOlmMachine)?.store();
-        Ok(store.olm_copy(users, sender_keys).await?)
-    }
-
-    /// Notifies of each time that the Olm account, sessions or devices were
-    /// stored.
-    pub async fn olm_changes(&self) -> Option<watch::Receiver<()>> {
-        Some(self.client.olm_machine().await.as_ref()?.store().olm_changes())
-    }
-
-    /// Get a room key by its session ID.
-    pub async fn room_key(
-        &self,
-        room_id: &RoomId,
-        session_id: &str,
-    ) -> Result<Option<InboundGroupSession>> {
-        let olm = self.client.olm_machine().await;
-        let store = olm.as_ref().ok_or(Error::NoOlmMachine)?.store();
-        Ok(store.get_inbound_group_session(room_id, session_id).await?)
     }
 
     /// Receive notifications of historic room key bundles as a [`Stream`].

@@ -32,7 +32,6 @@ expression: "serde_json::to_value(&room_event).unwrap()"
         "sender": "@carl:example.com",
         "type": "m.room.message"
       },
-      "message_index": 7,
       "unsigned_encryption_info": {
         "RelationsThreadLatestEvent": {
           "UnableToDecrypt": {

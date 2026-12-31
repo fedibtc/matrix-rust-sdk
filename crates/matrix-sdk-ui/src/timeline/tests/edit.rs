@@ -193,7 +193,6 @@ async fn test_edit_updates_encryption_info() {
             event: original_event,
             encryption_info: encryption_info.clone(),
             unsigned_encryption_info: None,
-            message_index: None,
         },
         None,
     );
@@ -225,7 +224,6 @@ async fn test_edit_updates_encryption_info() {
             event: edit_event,
             encryption_info: encryption_info.clone(),
             unsigned_encryption_info: None,
-            message_index: None,
         },
         None,
     );

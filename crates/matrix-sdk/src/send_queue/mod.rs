@@ -1223,7 +1223,6 @@ impl RoomSendQueue {
                     event: event.cast_unchecked(),
                     encryption_info: Arc::new(encryption_info),
                     unsigned_encryption_info: None,
-                    message_index: None,
                 },
                 None,
             ),
