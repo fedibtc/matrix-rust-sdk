@@ -4197,6 +4197,20 @@ impl Client {
         Ok(())
     }
 
+    /// Like [`Client::resume()`], for stores that another process may have
+    /// changed since the pause: also renews the `OlmMachine`, and leaves the
+    /// send queues off, so that nothing is sent before the caller has set the
+    /// session's newest tokens.
+    ///
+    /// Fails while another process keeps the stores locked, and can then be
+    /// called again.
+    #[cfg(feature = "e2e-encryption")]
+    pub async fn reopen(&self) -> Result<()> {
+        self.base_client().reopen_stores().await?;
+        self.base_client().regenerate_olm(None).await?;
+        Ok(())
+    }
+
     /// Perform database optimizations if any are available, i.e. vacuuming in
     /// SQLite.
     ///
