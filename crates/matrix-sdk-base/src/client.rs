@@ -13,6 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(feature = "e2e-encryption")]
+use std::time::Duration;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fmt,
@@ -25,6 +27,8 @@ use eyeball_im::{Vector, VectorDiff};
 use futures_util::Stream;
 #[cfg(all(feature = "e2e-encryption", feature = "unstable-msc4354"))]
 use matrix_sdk_common::executor::AbortOnDrop;
+#[cfg(feature = "e2e-encryption")]
+use matrix_sdk_common::sleep::sleep;
 use matrix_sdk_common::{cross_process_lock::CrossProcessLockConfig, timer};
 #[cfg(feature = "experimental-x509-identity-verification")]
 use matrix_sdk_crypto::x509::{RawX509Signer, RawX509Verifier};
@@ -145,6 +149,11 @@ pub struct BaseClient {
     #[cfg(feature = "e2e-encryption")]
     pub cross_signing_secret_sharing_enabled: bool,
 
+    /// Whether the `OlmMachine` should also put the to-device events that it
+    /// doesn't handle itself into a queue in the store.
+    #[cfg(feature = "e2e-encryption")]
+    pub to_device_queue_enabled: bool,
+
     /// If the client should handle verification events received when syncing.
     #[cfg(feature = "e2e-encryption")]
     pub handle_verification_events: bool,
@@ -246,6 +255,8 @@ impl BaseClient {
             #[cfg(feature = "e2e-encryption")]
             cross_signing_secret_sharing_enabled: true,
             #[cfg(feature = "e2e-encryption")]
+            to_device_queue_enabled: false,
+            #[cfg(feature = "e2e-encryption")]
             handle_verification_events: true,
             #[cfg(all(feature = "e2e-encryption", feature = "unstable-msc4354"))]
             sticky_redecryptor: Default::default(),
@@ -289,6 +300,7 @@ impl BaseClient {
             room_key_recipient_strategy: self.room_key_recipient_strategy.clone(),
             decryption_settings: self.decryption_settings.clone(),
             cross_signing_secret_sharing_enabled: self.cross_signing_secret_sharing_enabled,
+            to_device_queue_enabled: self.to_device_queue_enabled,
             handle_verification_events,
             #[cfg(feature = "unstable-msc4354")]
             sticky_redecryptor: Default::default(),
@@ -474,7 +486,8 @@ impl BaseClient {
         let builder = OlmMachineBuilder::new(&session_meta.user_id, &session_meta.device_id)
             .with_crypto_store(self.crypto_store.clone())
             .with_custom_account(custom_account)
-            .with_cross_signing_secret_sharing(self.cross_signing_secret_sharing_enabled);
+            .with_cross_signing_secret_sharing(self.cross_signing_secret_sharing_enabled)
+            .with_to_device_queue(self.to_device_queue_enabled);
 
         #[cfg(feature = "experimental-x509-identity-verification")]
         let builder = builder
@@ -488,7 +501,17 @@ impl BaseClient {
         #[cfg(feature = "unstable-msc4354")]
         let room_keys_stream = olm_machine.store().room_keys_received_stream();
 
-        *self.olm_machine.write().await = Some(olm_machine);
+        // Some callers hold on to the machine while they wait for the server,
+        // and read it once more before they are done. In the queue of the lock,
+        // that second read would wait for us, and we for the first one.
+        let mut guard = loop {
+            if let Ok(guard) = self.olm_machine.try_write() {
+                break guard;
+            }
+            sleep(Duration::from_millis(10)).await;
+        };
+        *guard = Some(olm_machine);
+        drop(guard);
 
         // Retry pending encrypted sticky events as this machine receives room
         // keys; the task bound to the previous machine, if any, is dropped.

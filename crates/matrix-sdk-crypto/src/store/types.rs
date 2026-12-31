@@ -22,17 +22,15 @@ use std::{
     time::Duration,
 };
 
+use matrix_sdk_common::deserialized_responses::{EncryptionInfo, ProcessedToDeviceEvent};
 use rand::Rng;
 use ruma::{
     MilliSecondsSinceUnixEpoch, OwnedDeviceId, OwnedRoomId, OwnedUserId,
-    events::secret::request::SecretName,
+    events::{AnyToDeviceEvent, secret::request::SecretName},
+    serde::Raw,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::value::RawValue;
-use vodozemac::{
-    Curve25519PublicKey, base64_encode,
-    olm::{AccountPickle, IdentityKeys, SessionPickle},
-};
+use vodozemac::{Curve25519PublicKey, base64_encode};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use super::{DehydrationError, GossipRequest};
@@ -47,118 +45,12 @@ use crate::{
     types::{
         EventEncryptionAlgorithm,
         events::{
+            ToDeviceEvents,
             room_key_bundle::RoomKeyBundleContent,
             room_key_withheld::{RoomKeyWithheldContent, RoomKeyWithheldEvent},
         },
     },
 };
-
-/// What decrypts to-device messages, see [`Store::olm_copy`].
-///
-/// [`Store::olm_copy`]: super::Store::olm_copy
-#[allow(missing_debug_implementations)]
-pub struct OlmCopy {
-    /// A `vodozemac::olm::AccountPickle` as JSON, without `signing_key` and
-    /// the fallback key before the current one.
-    pub account: Zeroizing<String>,
-    /// The public keys of the account.
-    pub identity_keys: IdentityKeys,
-    /// Up to where the to-device messages were processed.
-    pub next_batch_token: Option<String>,
-    /// By the Curve25519 key of each device, the device if we know it, and its
-    /// Olm sessions, the one used last first. Each is a
-    /// `vodozemac::olm::SessionPickle` as JSON, without the key of our own
-    /// chain, which reads what we send, older chains and skipped messages.
-    pub sessions: Vec<(Curve25519PublicKey, Option<DeviceData>, Vec<Zeroizing<String>>)>,
-}
-
-/// Only what decrypts new messages: fields added to the pickle stay out too.
-pub(super) fn decrypting_keys(account: &AccountPickle) -> serde_json::Result<Zeroizing<String>> {
-    #[derive(Serialize, Deserialize)]
-    struct Kept<'a> {
-        #[serde(borrow)]
-        diffie_hellman_key: &'a RawValue,
-        #[serde(borrow)]
-        one_time_keys: &'a RawValue,
-        #[serde(borrow)]
-        fallback_keys: FallbackKeys<'a>,
-    }
-
-    #[derive(Serialize, Deserialize)]
-    struct FallbackKeys<'a> {
-        key_id: u64,
-        #[serde(borrow)]
-        fallback_key: Option<&'a RawValue>,
-        #[serde(skip_deserializing)]
-        previous_fallback_key: (),
-    }
-
-    let all = Zeroizing::new(serde_json::to_string(account)?);
-    Ok(Zeroizing::new(serde_json::to_string(&serde_json::from_str::<Kept<'_>>(&all)?)?))
-}
-
-/// As [`decrypting_keys`]. The ratchet needs the root key and our ratchet key
-/// for the other side's next chain.
-pub(super) fn decrypting_session(session: &SessionPickle) -> serde_json::Result<Zeroizing<String>> {
-    #[derive(Serialize, Deserialize)]
-    struct Kept<'a> {
-        #[serde(borrow)]
-        session_keys: &'a RawValue,
-        #[serde(borrow)]
-        sending_ratchet: Sending<'a>,
-        #[serde(borrow)]
-        receiving_chains: Inner<Vec<Chain<'a>>>,
-        #[serde(borrow)]
-        config: &'a RawValue,
-    }
-
-    #[derive(Default, Serialize, Deserialize)]
-    struct Inner<T> {
-        inner: T,
-    }
-
-    #[derive(Serialize, Deserialize)]
-    struct Sending<'a> {
-        r#type: &'a str,
-        /// Only until we answer the other side's chain. It makes our next one.
-        #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
-        root_key: Option<NoKey>,
-        #[serde(borrow, default, skip_serializing_if = "Option::is_none")]
-        ratchet_key: Option<&'a RawValue>,
-        /// Only from then on.
-        #[serde(borrow, default, skip_serializing_if = "Option::is_none")]
-        active_ratchet: Option<&'a RawValue>,
-        #[serde(skip_deserializing)]
-        symmetric_key_ratchet: NoKey,
-    }
-
-    /// Zeros in place of a root key or a chain.
-    #[derive(Default, Serialize)]
-    struct NoKey {
-        key: [u8; 32],
-        index: u64,
-    }
-
-    #[derive(Serialize, Deserialize)]
-    struct Chain<'a> {
-        #[serde(borrow)]
-        ratchet_key: &'a RawValue,
-        #[serde(borrow)]
-        hkdf_ratchet: &'a RawValue,
-        #[serde(skip_deserializing)]
-        skipped_message_keys: Inner<[(); 0]>,
-    }
-
-    let all = Zeroizing::new(serde_json::to_string(session)?);
-    let mut kept = serde_json::from_str::<Kept<'_>>(&all)?;
-    if kept.sending_ratchet.active_ratchet.is_none() {
-        kept.sending_ratchet.root_key = Some(NoKey::default());
-    }
-    // The last one is the newest.
-    let chains = &mut kept.receiving_chains.inner;
-    chains.drain(..chains.len().saturating_sub(1));
-    Ok(Zeroizing::new(serde_json::to_string(&kept)?))
-}
 
 /// Aggregated changes to be saved in the database.
 ///
@@ -211,6 +103,68 @@ pub struct Changes {
     /// Updates to the list of rooms where we have recently accepted invites
     /// (and should now accept a key bundle, if one arrives soon).
     pub rooms_pending_key_bundle: HashMap<OwnedRoomId, Option<RoomPendingKeyBundleDetails>>,
+
+    /// To-device events to add at the end of the queue.
+    pub queued_to_device_events: Vec<QueuedToDeviceEvent>,
+}
+
+/// A to-device event that the application still has to handle, because it was
+/// received by an [`OlmMachine`] that only stores it.
+///
+/// See [`OlmMachineBuilder::with_to_device_queue`].
+///
+/// [`OlmMachine`]: crate::OlmMachine
+/// [`OlmMachineBuilder::with_to_device_queue`]: crate::OlmMachineBuilder::with_to_device_queue
+#[derive(Clone, Serialize, Deserialize)]
+pub struct QueuedToDeviceEvent {
+    /// The event, decrypted if it was encrypted.
+    pub event: Raw<AnyToDeviceEvent>,
+    /// The encryption info, if the event was encrypted.
+    pub encryption_info: Option<EncryptionInfo>,
+}
+
+impl QueuedToDeviceEvent {
+    /// The key of the queue among the custom values of a store.
+    pub const STORE_KEY: &str = "queued_to_device_events";
+
+    /// Returns `None` if the event couldn't be decrypted or is of a type that
+    /// the [`OlmMachine`](crate::OlmMachine) handles itself.
+    pub(crate) fn new(processed: &ProcessedToDeviceEvent) -> Option<Self> {
+        let (event, encryption_info) = match processed {
+            ProcessedToDeviceEvent::Decrypted { raw, encryption_info } => {
+                (raw, Some(encryption_info.clone()))
+            }
+            ProcessedToDeviceEvent::PlainText(raw) => (raw, None),
+            ProcessedToDeviceEvent::UnableToDecrypt { .. } | ProcessedToDeviceEvent::Invalid(_) => {
+                return None;
+            }
+        };
+
+        matches!(event.deserialize_as(), Ok(ToDeviceEvents::Custom(_)))
+            .then(|| Self { event: event.clone(), encryption_info })
+    }
+
+    /// Read the stored queue.
+    pub fn deserialize_queue(stored: Option<&[u8]>) -> serde_json::Result<Vec<Self>> {
+        stored.map_or_else(|| Ok(Vec::new()), serde_json::from_slice)
+    }
+
+    /// Add events at the end of the stored queue.
+    pub fn append_to_queue(
+        stored: Option<&[u8]>,
+        events: Vec<Self>,
+    ) -> serde_json::Result<Vec<u8>> {
+        let mut queue = Self::deserialize_queue(stored)?;
+        queue.extend(events);
+        serde_json::to_vec(&queue)
+    }
+}
+
+#[cfg(not(tarpaulin_include))]
+impl std::fmt::Debug for QueuedToDeviceEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QueuedToDeviceEvent").finish_non_exhaustive()
+    }
 }
 
 /// A secret that was received via an `m.secret.send` or
@@ -292,6 +246,7 @@ impl Changes {
             && self.secrets.is_empty()
             && self.next_batch_token.is_none()
             && self.received_room_key_bundles.is_empty()
+            && self.queued_to_device_events.is_empty()
     }
 }
 

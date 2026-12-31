@@ -89,12 +89,7 @@ pub fn make_test_event_with_event_id(
     let event = make_test_event_builder_with_event_id(room_id, content, event_id).into_raw();
 
     TimelineEvent::from_decrypted(
-        DecryptedRoomEvent {
-            event,
-            encryption_info,
-            unsigned_encryption_info: None,
-            message_index: None,
-        },
+        DecryptedRoomEvent { event, encryption_info, unsigned_encryption_info: None },
         Some(vec![Action::Notify]),
     )
 }
@@ -106,12 +101,7 @@ pub fn make_test_event_without_event_id(room_id: &RoomId, content: &str) -> Time
         make_test_event_builder_with_event_id(room_id, content, None).no_event_id().into_raw();
 
     TimelineEvent::from_decrypted(
-        DecryptedRoomEvent {
-            event,
-            encryption_info,
-            unsigned_encryption_info: None,
-            message_index: None,
-        },
+        DecryptedRoomEvent { event, encryption_info, unsigned_encryption_info: None },
         Some(vec![Action::Notify]),
     )
 }
@@ -132,12 +122,7 @@ pub fn make_test_event_without_event_type(room_id: &RoomId, content: &str) -> Ti
         .expect("should create raw from json string");
 
     TimelineEvent::from_decrypted(
-        DecryptedRoomEvent {
-            event,
-            encryption_info,
-            unsigned_encryption_info: None,
-            message_index: None,
-        },
+        DecryptedRoomEvent { event, encryption_info, unsigned_encryption_info: None },
         Some(vec![Action::Notify]),
     )
 }

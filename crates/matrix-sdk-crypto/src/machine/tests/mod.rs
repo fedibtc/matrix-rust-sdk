@@ -856,7 +856,6 @@ async fn test_megolm_encryption() {
     let decryption_result =
         bob.try_decrypt_room_event(&event, room_id, &decryption_settings).await.unwrap();
     assert_let!(RoomEventDecryptionResult::Decrypted(decrypted_event) = decryption_result);
-    assert_eq!(decrypted_event.message_index, Some(0));
     let decrypted_event = decrypted_event.event.deserialize().unwrap();
 
     if let AnyTimelineEvent::MessageLike(AnyMessageLikeEvent::RoomMessage(

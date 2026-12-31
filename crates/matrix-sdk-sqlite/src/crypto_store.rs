@@ -32,8 +32,8 @@ use matrix_sdk_crypto::{
     store::{
         CryptoStore,
         types::{
-            BackupKeys, Changes, DehydratedDeviceKey, PendingChanges, RoomKeyCounts,
-            RoomKeyWithheldEntry, RoomPendingKeyBundleDetails, RoomSettings,
+            BackupKeys, Changes, DehydratedDeviceKey, PendingChanges, QueuedToDeviceEvent,
+            RoomKeyCounts, RoomKeyWithheldEntry, RoomPendingKeyBundleDetails, RoomSettings,
             StoredRoomKeyBundleData,
         },
     },
@@ -1351,6 +1351,22 @@ impl CryptoStore for SqliteCryptoStore {
                     let room_id = this.encode_key("rooms_pending_key_bundle", &room);
                     let value = details.as_ref().map(|d| this.serialize_value(d)).transpose()?;
                     txn.set_room_pending_key_bundle(&room_id, value.as_deref())?;
+                }
+
+                if !changes.queued_to_device_events.is_empty() {
+                    let stored: Option<Vec<u8>> = txn
+                        .query_row(
+                            "SELECT value FROM kv WHERE key = ?",
+                            (QueuedToDeviceEvent::STORE_KEY,),
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    let stored = stored.as_deref().map(|s| this.decode_value(s)).transpose()?;
+                    let queue = QueuedToDeviceEvent::append_to_queue(
+                        stored.as_deref(),
+                        changes.queued_to_device_events,
+                    )?;
+                    txn.set_kv(QueuedToDeviceEvent::STORE_KEY, &this.encode_value(queue)?)?;
                 }
 
                 Ok::<_, Error>(())

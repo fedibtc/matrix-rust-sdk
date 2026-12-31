@@ -197,7 +197,6 @@ async fn test_live_location_no_sent_in_clear_shield() {
             event: encrypted_beacon_raw,
             encryption_info,
             unsigned_encryption_info: None,
-            message_index: None,
         },
         None,
     );

@@ -43,8 +43,8 @@ use matrix_sdk_crypto::{
     store::{
         CryptoStore, CryptoStoreError,
         types::{
-            BackupKeys, Changes, DehydratedDeviceKey, PendingChanges, RoomKeyCounts,
-            RoomKeyWithheldEntry, RoomPendingKeyBundleDetails, RoomSettings,
+            BackupKeys, Changes, DehydratedDeviceKey, PendingChanges, QueuedToDeviceEvent,
+            RoomKeyCounts, RoomKeyWithheldEntry, RoomPendingKeyBundleDetails, RoomSettings,
             StoredRoomKeyBundleData,
         },
     },
@@ -584,6 +584,20 @@ impl IndexeddbCryptoStore {
             core.put(
                 JsValue::from_str(keys::NEXT_BATCH_TOKEN),
                 self.serializer.serialize_value(next_batch)?,
+            );
+        }
+
+        // The caller holds `save_changes_lock`, so nobody else adds events between
+        // this read and the write.
+        if !changes.queued_to_device_events.is_empty() {
+            let stored = self.get_custom_value(QueuedToDeviceEvent::STORE_KEY).await?;
+            let queue = QueuedToDeviceEvent::append_to_queue(
+                stored.as_deref(),
+                changes.queued_to_device_events.clone(),
+            )?;
+            core.put(
+                JsValue::from_str(QueuedToDeviceEvent::STORE_KEY),
+                self.serializer.serialize_value(&queue)?,
             );
         }
 

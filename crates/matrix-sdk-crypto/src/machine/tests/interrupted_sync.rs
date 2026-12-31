@@ -127,8 +127,17 @@ struct RoomKey {
 }
 
 async fn load_machine(user_id: &UserId, store: &PersistentMemoryStore) -> OlmMachine {
+    load_machine_with_queue(user_id, store, false).await
+}
+
+async fn load_machine_with_queue(
+    user_id: &UserId,
+    store: &PersistentMemoryStore,
+    to_device_queue: bool,
+) -> OlmMachine {
     OlmMachineBuilder::new(user_id, bob_device_id())
         .with_crypto_store(store.clone())
+        .with_to_device_queue(to_device_queue)
         .build()
         .await
         .unwrap()
@@ -289,11 +298,80 @@ async fn test_own_device_change_during_sync_does_not_reset_olm_session() {
     }
 }
 
+/// Bob's machine only stores the events for the application. It is killed before
+/// a write, at every possible one. The application then finds each event once,
+/// in order, and no event that the machine handled itself.
+#[async_test]
+async fn test_queued_events_survive_kill_exactly_once() {
+    for writes in 0..MAX_WRITES {
+        let mut pair = Pair::new(alice_id(), super::user_id(), false).await;
+        pair.bob = load_machine_with_queue(pair.bob.user_id(), &pair.bob_store, true).await;
+
+        let custom = |nonce: u32| json!({ "nonce": nonce });
+        let key = pair.share_room_key(room_one()).await;
+        let events = [
+            encrypted_event(&pair.alice, &pair.bob, "org.example.custom", custom(1)).await,
+            key.event.clone(),
+            json_convert(&json!({
+                "sender": alice_id(), "type": "org.example.custom", "content": custom(2),
+            }))
+            .unwrap(),
+            dummy_event(&pair.alice, &pair.bob).await,
+            encrypted_event(&pair.alice, &pair.bob, "org.example.custom", custom(3)).await,
+        ];
+
+        let completed = pair.receive_and_stop(&events, writes);
+        assert!(completed || writes < MAX_WRITES - 1, "MAX_WRITES is too low");
+        pair.bob = load_machine_with_queue(pair.bob.user_id(), &pair.bob_store, true).await;
+
+        // The server sends the events again only if the position wasn't stored.
+        if pair.bob.store().next_batch_token().await.unwrap().is_none() {
+            receive(&pair.bob, &events).await;
+        }
+
+        pair.restart_bob().await;
+        let store = pair.bob.store();
+        let mut received = Vec::new();
+        while let Some(queued) = store.queued_to_device_events().await.unwrap().first() {
+            let content: Value = queued.event.get_field("content").unwrap().unwrap();
+            let sender = queued.encryption_info.as_ref().map(|info| info.sender.clone());
+            received.push((content["nonce"].as_u64().unwrap(), sender));
+            store.remove_oldest_queued_to_device_event().await.unwrap();
+        }
+
+        let alice = Some(alice_id().to_owned());
+        assert_eq!(
+            received,
+            [(1, alice.clone()), (2, None), (3, alice)],
+            "stopped after {writes} writes"
+        );
+        assert!(pair.bob_has(&key).await);
+    }
+}
+
+/// Without the option, the events are only returned.
+#[async_test]
+async fn test_events_are_not_queued_by_default() {
+    let pair = Pair::new(alice_id(), super::user_id(), false).await;
+    let event = encrypted_event(&pair.alice, &pair.bob, "org.example.custom", json!({})).await;
+
+    assert_eq!(receive(&pair.bob, &[event]).await.len(), 1);
+    assert!(pair.bob.store().queued_to_device_events().await.unwrap().is_empty());
+}
+
 async fn dummy_event(sender: &OlmMachine, recipient: &OlmMachine) -> Raw<AnyToDeviceEvent> {
+    encrypted_event(sender, recipient, "m.dummy", ToDeviceDummyEventContent::new()).await
+}
+
+async fn encrypted_event(
+    sender: &OlmMachine,
+    recipient: &OlmMachine,
+    event_type: &str,
+    content: impl serde::Serialize + std::fmt::Debug,
+) -> Raw<AnyToDeviceEvent> {
     let device =
         sender.get_device(recipient.user_id(), recipient.device_id(), None).await.unwrap().unwrap();
-    let (session, content, _) =
-        device.encrypt("m.dummy", ToDeviceDummyEventContent::new()).await.unwrap();
+    let (session, content, _) = device.encrypt(event_type, content).await.unwrap();
     sender.store().save_sessions(&[session]).await.unwrap();
 
     to_device_event(sender.user_id().to_owned(), content)

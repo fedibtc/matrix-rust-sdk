@@ -43,10 +43,9 @@ use matrix_sdk_base::{
     cross_process_lock::{AcquireCrossProcessLockFn, CrossProcessLock, CrossProcessLockError},
     crypto::{
         CrossSigningBootstrapRequests, OlmMachine,
-        olm::InboundGroupSession,
         store::{
             LockableCryptoStore, SecretImportError,
-            types::{OlmCopy, RoomKeyBundleInfo, RoomKeyInfo},
+            types::{QueuedToDeviceEvent, RoomKeyBundleInfo, RoomKeyInfo},
         },
         types::{
             SecretsBundle, SignedKey,
@@ -58,10 +57,11 @@ use matrix_sdk_base::{
     sleep::sleep,
     timeout::timeout,
 };
-use matrix_sdk_common::{executor::spawn, locks::Mutex as StdMutex};
+use matrix_sdk_common::{
+    deserialized_responses::ProcessedToDeviceEvent, executor::spawn, locks::Mutex as StdMutex,
+};
 use ruma::{
-    DeviceId, MilliSecondsSinceUnixEpoch, OwnedDeviceId, OwnedUserId, RoomId, TransactionId,
-    UserId,
+    DeviceId, MilliSecondsSinceUnixEpoch, OwnedDeviceId, OwnedUserId, TransactionId, UserId,
     api::{
         client::{
             keys::{
@@ -90,7 +90,7 @@ use ruma::{
 };
 use serde::{Deserialize, de::Error as _};
 use tasks::BundleReceiverTask;
-use tokio::sync::{Mutex, RwLockReadGuard, watch};
+use tokio::sync::{Mutex, RwLockReadGuard};
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 use tracing::{Instrument, Span, debug, error, instrument, warn};
 use url::Url;
@@ -705,14 +705,16 @@ impl Client {
     ) -> Result<()> {
         let _lock = self.locks().key_claim_lock.lock().await;
 
-        if let Some((request_id, request)) = self
+        // Don't hold on to the machine during the request.
+        let missing_sessions = self
             .olm_machine()
             .await
             .as_ref()
             .ok_or(Error::NoOlmMachine)?
             .get_missing_sessions(users)
-            .await?
-        {
+            .await?;
+
+        if let Some((request_id, request)) = missing_sessions {
             let response = self.send(request).await?;
             self.mark_request_as_sent(&request_id, &response).await?;
         }
@@ -1152,6 +1154,50 @@ impl Encryption {
         self.client.inner.e2ee.encryption_settings
     }
 
+    /// Whether another process received to-device events for this one, for
+    /// [`Self::handle_queued_to_device_events()`].
+    pub async fn has_queued_to_device_events(&self) -> Result<bool> {
+        let olm = self.client.olm_machine().await;
+        let store = olm.as_ref().ok_or(Error::NoOlmMachine)?.store();
+        Ok(!store.queued_to_device_events().await?.is_empty())
+    }
+
+    /// Run the event handlers for the to-device events that another process
+    /// received for this one, oldest first.
+    ///
+    /// See [`ClientBuilder::with_to_device_queue`]. Call this after that process
+    /// closed the store and before syncing, or these events are handled after
+    /// newer ones.
+    ///
+    /// An event is removed once its handlers have ended. So if this process is
+    /// killed before that, the event is handled again.
+    ///
+    /// [`ClientBuilder::with_to_device_queue`]: crate::ClientBuilder::with_to_device_queue
+    pub async fn handle_queued_to_device_events(&self) -> Result<()> {
+        let _guard = self.client.locks().to_device_queue_lock.lock().await;
+
+        // Handlers may need the `OlmMachine`, so don't hold on to it.
+        let store = {
+            let olm = self.client.olm_machine().await;
+            olm.as_ref().ok_or(Error::NoOlmMachine)?.store().clone()
+        };
+
+        for QueuedToDeviceEvent { event, encryption_info } in store.queued_to_device_events().await?
+        {
+            let event = match encryption_info {
+                Some(encryption_info) => {
+                    ProcessedToDeviceEvent::Decrypted { raw: event, encryption_info }
+                }
+                None => ProcessedToDeviceEvent::PlainText(event),
+            };
+
+            self.client.handle_sync_to_device_events(&[event]).await?;
+            store.remove_oldest_queued_to_device_event().await?;
+        }
+
+        Ok(())
+    }
+
     /// Get the public ed25519 key of our own device. This is usually what is
     /// called the fingerprint of the device.
     pub async fn ed25519_key(&self) -> Option<String> {
@@ -1497,14 +1543,15 @@ impl Encryption {
     /// # anyhow::Ok(()) };
     /// ```
     pub async fn request_user_identity(&self, user_id: &UserId) -> Result<Option<UserIdentity>> {
-        let olm = self.client.olm_machine().await;
-        let Some(olm) = olm.as_ref() else { return Ok(None) };
-
-        let (request_id, request) = olm.query_keys_for_users(iter::once(user_id));
+        // Don't hold on to the machine during the request.
+        let (request_id, request) = {
+            let olm = self.client.olm_machine().await;
+            let Some(olm) = olm.as_ref() else { return Ok(None) };
+            olm.query_keys_for_users(iter::once(user_id))
+        };
         self.client.keys_query(&request_id, request.device_keys).await?;
 
-        let identity = olm.get_identity(user_id, None).await?;
-        Ok(identity.map(|i| UserIdentity::new(self.client.clone(), i)))
+        Ok(self.get_user_identity(user_id).await?)
     }
 
     /// Returns a stream of device updates, allowing users to listen for
@@ -1747,13 +1794,16 @@ impl Encryption {
     /// Query the user's own device keys, if, and only if, we didn't have their
     /// identity in the first place.
     async fn ensure_initial_key_query(&self) -> Result<()> {
-        let olm_machine = self.client.olm_machine().await;
-        let olm_machine = olm_machine.as_ref().ok_or(Error::NoOlmMachine)?;
+        // Don't hold on to the machine during the request.
+        let (user_id, request_id, request) = {
+            let olm_machine = self.client.olm_machine().await;
+            let olm_machine = olm_machine.as_ref().ok_or(Error::NoOlmMachine)?;
+            let user_id = olm_machine.user_id();
+            let (request_id, request) = olm_machine.query_keys_for_users([user_id]);
+            (user_id.to_owned(), request_id, request)
+        };
 
-        let user_id = olm_machine.user_id();
-
-        if self.client.encryption().get_user_identity(user_id).await?.is_none() {
-            let (request_id, request) = olm_machine.query_keys_for_users([olm_machine.user_id()]);
+        if self.get_user_identity(&user_id).await?.is_none() {
             self.client.keys_query(&request_id, request.device_keys).await?;
         }
 
@@ -1883,7 +1933,7 @@ impl Encryption {
         &self,
         path: PathBuf,
         passphrase: &str,
-        predicate: impl FnMut(&InboundGroupSession) -> bool,
+        predicate: impl FnMut(&matrix_sdk_base::crypto::olm::InboundGroupSession) -> bool,
     ) -> Result<()> {
         let olm = self.client.olm_machine().await;
         let olm = olm.as_ref().ok_or(Error::NoOlmMachine)?;
@@ -2002,35 +2052,6 @@ impl Encryption {
         let olm = olm.as_ref()?;
 
         Some(olm.store().room_keys_received_stream())
-    }
-
-    /// Copy what decrypts to-device messages from these users and devices, see
-    /// [`Store::olm_copy`](matrix_sdk_base::crypto::store::Store::olm_copy).
-    pub async fn olm_copy(
-        &self,
-        users: &[OwnedUserId],
-        sender_keys: &[Curve25519PublicKey],
-    ) -> Result<OlmCopy> {
-        let olm = self.client.olm_machine().await;
-        let store = olm.as_ref().ok_or(Error::NoOlmMachine)?.store();
-        Ok(store.olm_copy(users, sender_keys).await?)
-    }
-
-    /// Notifies of each time that the Olm account, sessions or devices were
-    /// stored.
-    pub async fn olm_changes(&self) -> Option<watch::Receiver<()>> {
-        Some(self.client.olm_machine().await.as_ref()?.store().olm_changes())
-    }
-
-    /// Get a room key by its session ID.
-    pub async fn room_key(
-        &self,
-        room_id: &RoomId,
-        session_id: &str,
-    ) -> Result<Option<InboundGroupSession>> {
-        let olm = self.client.olm_machine().await;
-        let store = olm.as_ref().ok_or(Error::NoOlmMachine)?.store();
-        Ok(store.get_inbound_group_session(room_id, session_id).await?)
     }
 
     /// Receive notifications of historic room key bundles as a [`Stream`].
@@ -2546,32 +2567,194 @@ mod tests {
     };
 
     use futures_util::future::join;
+    use matrix_sdk_base::crypto::store::types::QueuedToDeviceEvent;
+    use matrix_sdk_common::{deserialized_responses::EncryptionInfo, locks::Mutex as StdMutex};
     use matrix_sdk_test::{
         DEFAULT_TEST_ROOM_ID, JoinedRoomBuilder, SyncResponseBuilder, async_test,
         event_factory::EventFactory,
     };
     use ruma::{
         event_id,
-        events::{reaction::ReactionEventContent, relation::Annotation},
+        events::{AnyToDeviceEvent, reaction::ReactionEventContent, relation::Annotation},
+        serde::Raw,
         user_id,
     };
     use serde_json::json;
-    use tokio::time::sleep;
+    use tokio::{
+        sync::Notify,
+        time::{sleep, timeout},
+    };
     use wiremock::{
         Mock, MockServer, Request, ResponseTemplate,
         matchers::{header, method, path_regex},
     };
 
     use crate::{
-        Client, assert_next_matches_with_timeout,
+        Client, SessionTokens, assert_next_matches_with_timeout,
         config::RequestConfig,
         encryption::{
             DuplicateOneTimeKeyErrorMessage, OAuthCrossSigningResetInfo, VerificationState,
         },
         test_utils::{
-            client::mock_matrix_session, logged_in_client, no_retry_test_client, set_client_session,
+            client::mock_matrix_session, logged_in_client, mocks::MatrixMockServer,
+            no_retry_test_client, set_client_session,
         },
     };
+
+    #[async_test]
+    async fn test_handle_queued_to_device_events() {
+        let client = logged_in_client(None).await;
+        let queue = json!([
+            {
+                "event": {
+                    "type": "org.example.custom",
+                    "sender": "@alice:example.org",
+                    "content": { "nonce": 1 },
+                },
+                "encryption_info": {
+                    "sender": "@alice:example.org",
+                    "sender_device": "ALICE",
+                    "algorithm_info": {
+                        "OlmV1Curve25519AesSha2": { "curve25519_public_key_base64": "abc" },
+                    },
+                    "verification_state": "Verified",
+                },
+            },
+            {
+                "event": {
+                    "type": "org.example.custom",
+                    "sender": "@bob:example.org",
+                    "content": { "nonce": 2 },
+                },
+                "encryption_info": null,
+            },
+        ]);
+        let store = client.olm_machine().await.as_ref().unwrap().store().clone();
+        store
+            .set_custom_value(QueuedToDeviceEvent::STORE_KEY, serde_json::to_vec(&queue).unwrap())
+            .await
+            .unwrap();
+
+        let handled = Arc::new(StdMutex::new(Vec::new()));
+        client.add_event_handler({
+            let handled = handled.clone();
+            let store = store.clone();
+            move |event: Raw<AnyToDeviceEvent>, info: Option<EncryptionInfo>| async move {
+                // The event is still in the store while we handle it.
+                let queued = store.queued_to_device_events().await.unwrap().len();
+                let content: serde_json::Value = event.get_field("content").unwrap().unwrap();
+                handled.lock().push((content["nonce"].as_u64().unwrap(), info.is_some(), queued));
+            }
+        });
+
+        // Two calls at the same time don't handle an event twice.
+        let encryption = client.encryption();
+        let (first, second) = join(
+            encryption.handle_queued_to_device_events(),
+            encryption.handle_queued_to_device_events(),
+        )
+        .await;
+        first.unwrap();
+        second.unwrap();
+
+        assert_eq!(*handled.lock(), [(1, true, 2), (2, false, 1)]);
+        assert!(store.queued_to_device_events().await.unwrap().is_empty());
+    }
+
+    /// Reopens the stores of Alice while she waits for an answer to a request
+    /// that `start` sends to the given endpoint.
+    async fn check_reopen_during_request<F: Future + Send + 'static>(
+        endpoint: &str,
+        answer: serde_json::Value,
+        start: impl FnOnce(Client, Client) -> F,
+    ) where
+        F::Output: Send,
+    {
+        let server = MatrixMockServer::new().await;
+        server.mock_crypto_endpoints_preset().await;
+        let (alice, bob) = server.set_up_alice_and_bob_for_encryption().await;
+
+        let answered = Arc::new(AtomicBool::new(false));
+        let requested = Arc::new(Notify::new());
+        Mock::given(method("POST"))
+            .and(path_regex(format!("^/_matrix/client/.*/keys/{endpoint}$")))
+            .respond_with({
+                let requested = requested.clone();
+                move |_: &Request| {
+                    requested.notify_one();
+                    ResponseTemplate::new(200)
+                        .set_body_json(&answer)
+                        .set_delay(Duration::from_millis(500))
+                }
+            })
+            .with_priority(1)
+            .mount(server.server())
+            .await;
+
+        let task = tokio::spawn({
+            let answered = answered.clone();
+            let request = start(alice.clone(), bob);
+            async move {
+                request.await;
+                answered.store(true, Ordering::SeqCst);
+            }
+        });
+        requested.notified().await;
+        assert!(answered.load(Ordering::SeqCst).not());
+
+        let limit = Duration::from_secs(10);
+        alice.pause().await.unwrap();
+        timeout(limit, alice.reopen()).await.expect("reopening hangs").unwrap();
+        timeout(limit, task).await.expect("the request hangs").unwrap();
+    }
+
+    #[async_test]
+    async fn test_reopen_during_keys_query() {
+        let answer = json!({ "device_keys": {} });
+        check_reopen_during_request("query", answer, |alice, bob| async move {
+            let _ = alice.encryption().request_user_identity(bob.user_id().unwrap()).await;
+        })
+        .await;
+    }
+
+    #[async_test]
+    async fn test_reopen_during_keys_claim() {
+        let answer = json!({ "one_time_keys": {} });
+        check_reopen_during_request("claim", answer, |alice, bob| async move {
+            let _ = alice.claim_one_time_keys([bob.user_id().unwrap()].into_iter()).await;
+        })
+        .await;
+    }
+
+    /// This still holds on to the machine during the request.
+    #[async_test]
+    async fn test_reopen_while_machine_is_in_use() {
+        let answer = json!({ "device_keys": {} });
+        check_reopen_during_request("query", answer, |alice, bob| async move {
+            let olm_machine = alice.olm_machine().await;
+            let user_id = bob.user_id().unwrap();
+            let (id, request) =
+                olm_machine.as_ref().unwrap().query_keys_for_users([user_id].into_iter());
+            let _ = alice.keys_query(&id, request.device_keys).await;
+        })
+        .await;
+    }
+
+    #[async_test]
+    async fn test_set_session_tokens_of_live_client() {
+        let client = logged_in_client(None).await;
+        let mut changes = client.subscribe_to_session_changes();
+
+        client.set_session_tokens(SessionTokens {
+            access_token: "new".to_owned(),
+            refresh_token: Some("new_refresh".to_owned()),
+        });
+
+        assert_eq!(client.access_token().as_deref(), Some("new"));
+        let tokens = client.session_tokens().unwrap();
+        assert_eq!(tokens.refresh_token.as_deref(), Some("new_refresh"));
+        assert!(changes.try_recv().is_err());
+    }
 
     /// Mocks the key endpoints. The first key upload takes a while.
     async fn mock_slow_keys_upload(server: &MockServer) {

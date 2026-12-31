@@ -55,7 +55,7 @@ macro_rules! cryptostore_integration_tests {
                 store::{
                     types::{
                         BackupDecryptionKey, Changes, DehydratedDeviceKey, DeviceChanges,
-                        IdentityChanges, PendingChanges, StoredRoomKeyBundleData, RoomKeyWithheldEntry,
+                        IdentityChanges, PendingChanges, QueuedToDeviceEvent, StoredRoomKeyBundleData, RoomKeyWithheldEntry,
                         RoomSettings
                     },
                     CryptoStore, GossipRequest,
@@ -1468,6 +1468,38 @@ macro_rules! cryptostore_integration_tests {
 
                 let loaded_2 = store.get_custom_value("B").await.unwrap();
                 assert_eq!(None, loaded_2);
+            }
+
+            #[async_test]
+            async fn test_queued_to_device_events_keep_their_order() {
+                let queued = |nonce: u32| QueuedToDeviceEvent {
+                    event: Raw::from_json_string(
+                        json!({ "type": "org.example.custom", "nonce": nonce }).to_string(),
+                    )
+                    .unwrap(),
+                    encryption_info: None,
+                };
+                let (_, store) = get_loaded_store("queued_to_device_events").await;
+
+                for (token, events) in
+                    [("one", vec![queued(1), queued(2)]), ("two", vec![]), ("three", vec![queued(3)])]
+                {
+                    let changes = Changes {
+                        next_batch_token: Some(token.to_owned()),
+                        queued_to_device_events: events,
+                        ..Default::default()
+                    };
+                    store.save_changes(changes).await.unwrap();
+                }
+
+                let stored = store.get_custom_value(QueuedToDeviceEvent::STORE_KEY).await.unwrap();
+                let nonces: Vec<_> = QueuedToDeviceEvent::deserialize_queue(stored.as_deref())
+                    .unwrap()
+                    .iter()
+                    .map(|queued| queued.event.get_field::<u32>("nonce").unwrap().unwrap())
+                    .collect();
+                assert_eq!(nonces, [1, 2, 3]);
+                assert_eq!(store.next_batch_token().await.unwrap().as_deref(), Some("three"));
             }
 
             #[async_test]

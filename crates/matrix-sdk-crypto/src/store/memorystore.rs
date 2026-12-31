@@ -39,8 +39,8 @@ use super::{
     Account, CryptoStore, InboundGroupSession, Session,
     caches::DeviceStore,
     types::{
-        BackupKeys, Changes, DehydratedDeviceKey, PendingChanges, RoomKeyCounts, RoomSettings,
-        StoredRoomKeyBundleData, TrackedUser,
+        BackupKeys, Changes, DehydratedDeviceKey, PendingChanges, QueuedToDeviceEvent,
+        RoomKeyCounts, RoomSettings, StoredRoomKeyBundleData, TrackedUser,
     },
 };
 use crate::{
@@ -340,6 +340,16 @@ impl CryptoStore for MemoryStore {
                         .insert(session_id, event);
                 }
             }
+        }
+
+        if !changes.queued_to_device_events.is_empty() {
+            let mut custom_values = self.custom_values.write();
+            let queue = QueuedToDeviceEvent::append_to_queue(
+                custom_values.get(QueuedToDeviceEvent::STORE_KEY).map(Vec::as_slice),
+                changes.queued_to_device_events,
+            )
+            .expect("The queue should always serialize to and from JSON");
+            custom_values.insert(QueuedToDeviceEvent::STORE_KEY.to_owned(), queue);
         }
 
         if let Some(next_batch_token) = changes.next_batch_token {

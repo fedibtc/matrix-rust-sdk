@@ -872,6 +872,10 @@ impl SlidingSync {
                 }
             }
 
+            // A response that is being handled goes on in a task of its own, and
+            // still needs the stores. The caller may close them next.
+            drop(self.inner.position.lock().await);
+
             debug!("Sync stream has exited.");
         }
     }
@@ -2380,6 +2384,65 @@ mod tests {
 
         // The sync loop is actually running.
         assert!(stream.next().await.is_some());
+
+        Ok(())
+    }
+
+    #[cfg(feature = "e2e-encryption")]
+    #[async_test]
+    async fn test_stopped_sync_ends_after_the_response_was_handled() -> Result<()> {
+        use ruma::events::AnyToDeviceEvent;
+
+        let server = MockServer::start().await;
+        let client = logged_in_client(Some(server.uri())).await;
+        let sliding_sync = client
+            .sliding_sync("test")?
+            .with_to_device_extension(
+                assign!(http::request::ToDevice::default(), { enabled: Some(true) }),
+            )
+            .with_e2ee_extension(assign!(http::request::E2EE::default(), { enabled: Some(true) }))
+            .build()
+            .await?;
+
+        Mock::given(SlidingSyncMatcher)
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "pos": "1",
+                "extensions": {
+                    "to_device": {
+                        "next_batch": "1",
+                        "events": [{
+                            "type": "org.example.custom",
+                            "sender": "@example:localhost",
+                            "content": {},
+                        }],
+                    },
+                },
+            })))
+            .mount(&server)
+            .await;
+
+        // The handler starts, and ends some time after the sync was stopped.
+        let (started_sender, mut started) = tokio::sync::mpsc::unbounded_channel();
+        let ended = Arc::new(Mutex::new(false));
+        client.add_event_handler({
+            let ended = ended.clone();
+            move |_: Raw<AnyToDeviceEvent>| async move {
+                let _ = started_sender.send(());
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                *ended.lock().unwrap() = true;
+            }
+        });
+
+        let sync = sliding_sync.sync();
+        let mut sync = pin!(sync);
+        let stop = async {
+            started.recv().await.unwrap();
+            sliding_sync.stop_sync().unwrap();
+        };
+        let (next, ()) = futures_util::future::join(sync.next(), stop).await;
+
+        assert!(next.is_none(), "the stream was stopped");
+        assert!(*ended.lock().unwrap(), "the response is still being handled");
 
         Ok(())
     }

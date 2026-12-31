@@ -92,7 +92,7 @@ use crate::{
         caches::StoreCache,
         types::{
             Changes, CrossSigningKeyExport, DeviceChanges, IdentityChanges, PendingChanges,
-            RoomKeyInfo, RoomSettings, StoredRoomKeyBundleData,
+            QueuedToDeviceEvent, RoomKeyInfo, RoomSettings, StoredRoomKeyBundleData,
         },
     },
     types::{
@@ -156,6 +156,10 @@ pub struct OlmMachineBuilder {
     /// Whether the built [`OlmMachine`] should respond to incoming
     /// `m.secret.request` messages for private cross-signing keys.
     cross_signing_secret_sharing_enabled: bool,
+
+    /// Whether the built [`OlmMachine`] should put the to-device events that it
+    /// doesn't handle itself into a queue in the store.
+    to_device_queue_enabled: bool,
 }
 
 impl OlmMachineBuilder {
@@ -172,6 +176,7 @@ impl OlmMachineBuilder {
             #[cfg(feature = "experimental-x509-identity-verification")]
             x509_signer: None,
             cross_signing_secret_sharing_enabled: true,
+            to_device_queue_enabled: false,
         }
     }
 
@@ -225,6 +230,21 @@ impl OlmMachineBuilder {
     /// Enabled (`true`) by default.
     pub fn with_cross_signing_secret_sharing(mut self, enabled: bool) -> Self {
         self.cross_signing_secret_sharing_enabled = enabled;
+        self
+    }
+
+    /// Configure whether the [`OlmMachine`] should also put the to-device
+    /// events of unknown or custom types into a queue in the store.
+    ///
+    /// Such an event is stored in the same write as the position of the sync,
+    /// after which the server doesn't send it again. This is for a process that
+    /// syncs on behalf of the application, like a notification extension, and
+    /// that can't handle these events. The application then gets them from
+    /// [`Store::queued_to_device_events`].
+    ///
+    /// Disabled (`false`) by default.
+    pub fn with_to_device_queue(mut self, enabled: bool) -> Self {
+        self.to_device_queue_enabled = enabled;
         self
     }
 
@@ -282,6 +302,8 @@ pub struct OlmMachineInner {
     identity_manager: IdentityManager,
     /// A state machine that handles creating room key backups.
     backup_machine: BackupMachine,
+    /// See [`OlmMachineBuilder::with_to_device_queue`].
+    to_device_queue_enabled: bool,
 }
 
 #[cfg(not(tarpaulin_include))]
@@ -351,6 +373,7 @@ impl OlmMachine {
             identity_manager,
             self.store().private_identity(),
             None,
+            false,
         );
         machine.set_cross_signing_secret_sharing_enabled(
             self.is_cross_signing_secret_sharing_enabled(),
@@ -394,6 +417,7 @@ impl OlmMachine {
         identity_manager: IdentityManager,
         user_identity: Arc<Mutex<PrivateCrossSigningIdentity>>,
         maybe_backup_key: Option<MegolmV1BackupKey>,
+        to_device_queue_enabled: bool,
     ) -> Self {
         let group_session_manager = GroupSessionManager::new(store.clone());
 
@@ -421,6 +445,7 @@ impl OlmMachine {
             key_request_machine,
             identity_manager,
             backup_machine,
+            to_device_queue_enabled,
         });
 
         Self { inner }
@@ -438,6 +463,7 @@ impl OlmMachine {
             #[cfg(feature = "experimental-x509-identity-verification")]
             x509_signer,
             cross_signing_secret_sharing_enabled,
+            to_device_queue_enabled,
         } = builder;
 
         Span::current()
@@ -553,6 +579,7 @@ impl OlmMachine {
             identity_manager,
             identity,
             maybe_backup_key,
+            to_device_queue_enabled,
         );
         machine.set_cross_signing_secret_sharing_enabled(cross_signing_secret_sharing_enabled);
 
@@ -1962,17 +1989,23 @@ impl OlmMachine {
             )
         }
 
-        let (events, changes) = self
+        let (events, mut changes) = self
             .preprocess_sync_changes(&mut store_transaction, sync_changes, decryption_settings)
             .await?;
+
+        if self.inner.to_device_queue_enabled {
+            changes.queued_to_device_events =
+                events.iter().filter_map(QueuedToDeviceEvent::new).collect();
+        }
 
         // Technically save_changes also does the same work, so if it's slow we
         // could refactor this to do it only once.
         let room_key_updates: Vec<_> =
             changes.inbound_group_sessions.iter().map(RoomKeyInfo::from).collect();
 
-        // The new Olm sessions, the room keys that we received through them, and
-        // the position of the sync have to be stored in a single write.
+        // The new Olm sessions, the room keys that we received through them, the
+        // queued events and the position of the sync have to be stored in a
+        // single write.
         store_transaction.save_changes(changes).await?;
         store_transaction.commit().await?;
 
@@ -2582,12 +2615,7 @@ impl OlmMachine {
         #[cfg(feature = "experimental-encrypted-state-events")]
         self.verify_packed_state_key(&event, &decrypted_event)?;
 
-        Ok(DecryptedRoomEvent {
-            event: decrypted_event,
-            encryption_info,
-            unsigned_encryption_info,
-            message_index: Some(content.message_index()),
-        })
+        Ok(DecryptedRoomEvent { event: decrypted_event, encryption_info, unsigned_encryption_info })
     }
 
     /// If the passed event is a state event, verify its outer packed state key

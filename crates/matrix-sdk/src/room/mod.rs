@@ -2661,8 +2661,8 @@ impl Room {
     /// with an out-of-date device list.
     #[cfg(feature = "e2e-encryption")]
     async fn query_keys_for_untracked_or_dirty_users(&self) -> Result<()> {
-        let olm = self.client.olm_machine().await;
-        let olm = olm.as_ref().expect("Olm machine wasn't started");
+        let olm_guard = self.client.olm_machine().await;
+        let olm = olm_guard.as_ref().expect("Olm machine wasn't started");
 
         let members =
             self.client.state_store().get_user_ids(self.room_id(), RoomMemberships::ACTIVE).await?;
@@ -2682,6 +2682,8 @@ impl Room {
 
         let (req_id, request) =
             olm.query_keys_for_users(members_with_unknown_devices.map(|owned| owned.borrow()));
+        // Don't hold on to the machine during the request.
+        drop(olm_guard);
 
         if !request.device_keys.is_empty() {
             self.client.keys_query(&req_id, request.device_keys).await?;
