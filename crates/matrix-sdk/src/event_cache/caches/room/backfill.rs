@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 use super::{
     super::{
         super::{
-            EventsOrigin, Result,
+            EventHandlerCause, EventsOrigin, Result,
             deduplicator::{DeduplicationOutcome, filter_duplicate_events},
             persistence::load_linked_chunk_metadata,
             states::StateLockWriteGuard,
@@ -156,11 +156,7 @@ impl RoomBackfill {
                 continue;
             }
 
-            state.state.is_backfilling = true;
-            let has_events = self.store(&mut state, gap_identifier, next, events, new_token).await;
-            state.state.is_backfilling = false;
-
-            if !has_events? {
+            if !self.store(&mut state, gap_identifier, next, events, new_token).await? {
                 return Ok(BackfillPage::Empty);
             }
         }
@@ -263,7 +259,12 @@ impl RoomBackfill {
 
         // First, as nothing would do it later: these events are known once they
         // are stored. The server has redacted those of this page itself.
-        state.apply_redactions_and_save_bundled_events(topo_ordered_events.iter()).await?;
+        state
+            .apply_redactions_and_save_bundled_events(
+                topo_ordered_events.iter(),
+                EventHandlerCause::Backfilled,
+            )
+            .await?;
 
         state
             .replace_gap_in_store(

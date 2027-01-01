@@ -40,7 +40,7 @@ pub(super) use self::updates::PinnedEventsCacheUpdateSender;
 use super::super::redecryptor::MaybeResolvedEvent;
 use super::{
     super::{
-        EventCacheError, EventsOrigin, Result,
+        EventCacheError, EventHandlerCause, EventsOrigin, Result,
         deduplicator::{DeduplicationOutcome, filter_duplicate_events},
         persistence::{find_event, send_updates_to_store},
         states::{
@@ -408,6 +408,7 @@ impl<'a> StateLockWriteGuard<'a, PinnedEventsCacheState> {
             linked_chunk_id,
             &self.state.linked_chunk_update_sender,
             self.state.on_batch_persisted.clone(),
+            EventHandlerCause::Received,
             updates,
         )
         .await

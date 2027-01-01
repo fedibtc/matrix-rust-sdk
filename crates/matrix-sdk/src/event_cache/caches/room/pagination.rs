@@ -39,7 +39,7 @@ pub use super::super::pagination::PaginationStatus;
 use super::{
     super::{
         super::{
-            EventCacheError, EventsOrigin, Result, RoomEventCacheGenericUpdate,
+            EventCacheError, EventHandlerCause, EventsOrigin, Result, RoomEventCacheGenericUpdate,
             deduplicator::{DeduplicationOutcome, filter_duplicate_events},
         },
         TimelineVectorDiffs,
@@ -230,6 +230,13 @@ impl PaginatedCache for Arc<RoomEventCacheInner> {
         };
 
         let chunk_content = new_first_chunk.content.clone();
+
+        // Before the chunk is in memory: if this future is dropped meanwhile,
+        // the next pagination loads the chunk again.
+        if let ChunkContent::Items(events) = &chunk_content {
+            let on_loaded = state.state.on_batch_persisted.clone();
+            on_loaded(events.iter().collect(), EventHandlerCause::Loaded).await;
+        }
 
         // We've reached the start on disk, if and only if, there was no chunk
         // prior to the one we just loaded.

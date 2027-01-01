@@ -158,8 +158,8 @@ use tracing::{info, instrument, trace, warn};
 #[cfg(doc)]
 use super::RoomEventCache;
 use super::{
-    EventCache, EventCacheError, EventCacheInner, EventsOrigin, RoomEventCacheGenericUpdate,
-    RoomEventCacheUpdate, TimelineVectorDiffs,
+    EventCache, EventCacheError, EventCacheInner, EventHandlerCause, EventsOrigin,
+    RoomEventCacheGenericUpdate, RoomEventCacheUpdate, TimelineVectorDiffs,
     caches::{
         EventLocation, event_linked_chunk::EventLinkedChunk, room::RoomEventCacheLinkedChunkUpdate,
     },
@@ -522,11 +522,12 @@ impl EventCacheInner {
 
             // Replace all resolved events in the store.
             state
-                .save_events(
+                .save_events_with_cause(
                     maybe_resolved_events
                         .iter()
                         .filter_map(|resolved_event| resolved_event.as_resolved())
                         .cloned(),
+                    EventHandlerCause::Decrypted,
                 )
                 .await?;
 
@@ -2611,7 +2612,7 @@ mod tests {
     async fn test_a_key_that_arrives_during_a_backfill_reaches_the_handlers() {
         use std::ops::ControlFlow;
 
-        use crate::event_cache::BackfillEnd;
+        use crate::event_cache::{BackfillEnd, EventHandlerCause};
 
         let room_id = room_id!("!test:localhost");
         let event_id = event_id!("$late_key");
@@ -2621,9 +2622,9 @@ mod tests {
         .await;
         let event_cache = bob.event_cache().unwrap();
         let (sender, mut decrypted) = tokio::sync::mpsc::unbounded_channel();
-        event_cache.add_event_handler(move |_, event| {
+        event_cache.add_event_handler_with_cause(move |_, event, cause| {
             if event.event_id() == Some(event_id!("$late_key")) && !event.kind.is_utd() {
-                sender.send(()).unwrap();
+                sender.send(cause).unwrap();
             }
             Box::pin(async {})
         });
@@ -2678,7 +2679,8 @@ mod tests {
         });
         assert_eq!(end, BackfillEnd::ReachedStart);
 
-        timeout(decrypted.recv(), Duration::from_secs(5)).await.unwrap().unwrap();
+        let cause = timeout(decrypted.recv(), Duration::from_secs(5)).await.unwrap().unwrap();
+        assert_eq!(cause, EventHandlerCause::Decrypted);
         let stored = room_event_cache.find_event(event_id).await.unwrap().unwrap();
         assert_matches!(stored.kind, TimelineEventKind::Decrypted { .. });
     }

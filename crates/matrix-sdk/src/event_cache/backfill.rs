@@ -3,19 +3,19 @@
 
 use std::ops::ControlFlow;
 
-use matrix_sdk_base::{SendOutsideWasm, SyncOutsideWasm, deserialized_responses::TimelineEvent};
-use matrix_sdk_common::BoxFuture;
 use ruma::RoomId;
 
 use super::{
     BackPaginationOutcome, EventCache,
     back_pagination_queue::{
-        BackPaginationRequest, BackPaginationRunResult, BackPaginationStopReason, Priority,
+        self, BackPaginationRequest, BackPaginationRunResult, BackPaginationStopReason, Priority,
     },
 };
 
-/// Number of events per request of a backfill.
-const BATCH_SIZE: u16 = 100;
+/// Number of events per request of a backfill: some pages of the other
+/// paginations. They are stored as chunks of that size, so that these get as
+/// far as without the backfill.
+const BATCH_SIZE: u16 = 3 * back_pagination_queue::BATCH_SIZE;
 
 /// How an [`EventCache::backfill_room`] ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,7 +43,8 @@ impl EventCache {
     /// What differs from [`RoomEventCache::pagination`]:
     ///
     /// - The handlers of [`EventCache::add_event_handler`] don't get the
-    ///   events, those of [`EventCache::add_backfill_event_handler`] do.
+    ///   events, those of
+    ///   [`EventCache::add_event_handler_with_cause`] do.
     /// - It loads nothing in memory, and the room's subscribers don't get the
     ///   events. A later pagination finds them in the store, and the usual
     ///   handlers don't get them then either. If it asks the server for a page
@@ -101,19 +102,6 @@ impl EventCache {
 
         let _ = self.inner.running_backfills.write().await;
     }
-
-    /// Like [`EventCache::add_event_handler`], but for the events that
-    /// [`EventCache::backfill_room`] loads. This includes those that couldn't
-    /// be decrypted.
-    pub fn add_backfill_event_handler<F>(&self, handler: F)
-    where
-        F: for<'a> Fn(&'a RoomId, &'a TimelineEvent) -> BoxFuture<'a, ()>
-            + SendOutsideWasm
-            + SyncOutsideWasm
-            + 'static,
-    {
-        self.inner.backfill_event_handlers.write().push(std::sync::Arc::new(handler));
-    }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -145,7 +133,7 @@ mod tests {
     use crate::{
         Client,
         event_cache::{
-            BackPaginationOutcome,
+            BackPaginationOutcome, EventHandlerCause,
             back_pagination_queue::{BackPaginationRequest, Priority},
         },
         test_utils::mocks::{MatrixMockServer, RoomMessagesResponseTemplate},
@@ -211,8 +199,10 @@ mod tests {
             Box::pin(async {})
         });
         let seen = backfilled.clone();
-        event_cache.add_backfill_event_handler(move |_, event| {
-            seen.lock().unwrap().push(event.event_id().unwrap().to_owned());
+        event_cache.add_event_handler_with_cause(move |_, event, cause| {
+            if cause == EventHandlerCause::Backfilled {
+                seen.lock().unwrap().push(event.event_id().unwrap().to_owned());
+            }
             Box::pin(async {})
         });
         (client, live, backfilled)
@@ -364,6 +354,37 @@ mod tests {
         assert_eq!(backfilled.lock().unwrap().len(), 4);
         assert!(live.lock().unwrap().is_empty());
 
+        // A pagination tells the handlers once it gets there.
+        let shown = Seen::default();
+        let seen = shown.clone();
+        client.event_cache().unwrap().add_event_handler_with_cause(move |_, event, cause| {
+            if cause == EventHandlerCause::Loaded {
+                seen.lock().unwrap().push(event.event_id().unwrap().to_owned());
+            }
+            Box::pin(async {})
+        });
+        paginate(&client).await;
+        assert_eq!(shown.lock().unwrap().as_slice(), ["$3", "$4"]);
+
+        // So does a sync that has nothing else.
+        server
+            .sync_room(
+                &client,
+                JoinedRoomBuilder::new(room())
+                    .add_timeline_event(factory().text_msg("1").event_id(event_id!("$1"))),
+            )
+            .await;
+        timeout(Duration::from_secs(5), async {
+            while shown.lock().unwrap().len() < 3 {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        // More can follow, as the event cache now looks for the unread events
+        assert_eq!(shown.lock().unwrap()[..3], ["$3", "$4", "$1"]);
+        assert!(live.lock().unwrap().is_empty());
+
         // New events go to the others, as always.
         server
             .sync_room(
@@ -386,6 +407,31 @@ mod tests {
         assert_eq!(scroll_up(&client).await, ["$1", "$2", "$3", "$4", "$new", "$live"]);
         assert_eq!(live.lock().unwrap().len(), 1);
         assert_eq!(backfilled.lock().unwrap().len(), 4);
+    }
+
+    /// Else a pagination that counts its pages gets further back, or less far.
+    #[async_test]
+    async fn test_a_backfill_stores_chunks_of_the_size_of_a_page() {
+        let server = MatrixMockServer::new().await;
+        let (client, _live, _backfilled) = setup(&server).await;
+        let ids = (0..100).map(|n| format!("${n}")).collect::<Vec<_>>();
+        let ids = ids.iter().map(String::as_str).collect::<Vec<_>>();
+        let (newer, older) = ids.split_at(super::BATCH_SIZE.into());
+        let pages = [("start", page(newer).end_token("second")), ("second", page(older))];
+        for (from, response) in pages {
+            let messages = server.mock_room_messages().match_from(from);
+            let messages = messages.match_limit(super::BATCH_SIZE.into());
+            messages.ok(response).mock_once().mount().await;
+        }
+        assert_eq!(walk(&client).await.len(), 101);
+
+        let (room_event_cache, _drop_handles) =
+            client.event_cache().unwrap().room(room()).await.unwrap();
+        let (_, _subscriber) = room_event_cache.subscribe().await.unwrap();
+        for num_events in [30, 30, 30, 10] {
+            let page = room_event_cache.pagination().run_backwards_once(30).await.unwrap();
+            assert_eq!(page.events.len(), num_events);
+        }
     }
 
     #[async_test]

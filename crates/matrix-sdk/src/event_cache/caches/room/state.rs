@@ -14,7 +14,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    iter::empty,
+    iter::{empty, once},
     sync::Arc,
 };
 
@@ -22,10 +22,7 @@ use eyeball::SharedObservable;
 use eyeball_im::VectorDiff;
 use matrix_sdk_base::{
     RoomInfoNotableUpdateReasons, apply_redaction,
-    event_cache::{
-        Event, Gap,
-        store::{DEFAULT_CHUNK_CAPACITY, EventCacheStoreLockGuard},
-    },
+    event_cache::{Event, Gap, store::EventCacheStoreLockGuard},
     linked_chunk::{
         ChunkContent, ChunkIdentifier, ChunkIdentifierGenerator, ChunkMetadata, LinkedChunkId,
         OwnedLinkedChunkId, Position, Update, lazy_loader,
@@ -50,8 +47,8 @@ use super::super::super::redecryptor::MaybeResolvedEvent;
 use super::{
     super::{
         super::{
-            EventCacheError,
-            back_pagination_queue::BackPaginationQueue,
+            EventCacheError, EventHandlerCause,
+            back_pagination_queue::{BATCH_SIZE, BackPaginationQueue},
             deduplicator::{DeduplicationOutcome, filter_duplicate_events},
             persistence::{
                 find_event, find_event_relations, find_event_with_relations,
@@ -130,15 +127,7 @@ pub struct RoomEventCacheState {
     back_pagination_queue: Option<BackPaginationQueue>,
 
     /// The callback to fire when a batch of events has been persisted.
-    on_batch_persisted: OnBatchPersisted,
-
-    /// The callback to fire instead of `on_batch_persisted` when the events
-    /// come from a backfill.
-    on_backfill_persisted: OnBatchPersisted,
-
-    /// Whether the change that is being made under the lock is a backfill's,
-    /// see [`super::super::super::EventCache::backfill_room`].
-    pub(super) is_backfilling: bool,
+    pub(super) on_batch_persisted: OnBatchPersisted,
 
     /// Changes when a redaction arrives, and when another process may have
     /// stored one. What was asked from the server before is outdated then.
@@ -146,11 +135,6 @@ pub struct RoomEventCacheState {
 }
 
 impl RoomEventCacheState {
-    /// The callback to fire for the change that is being made.
-    fn on_persisted(&self) -> &OnBatchPersisted {
-        if self.is_backfilling { &self.on_backfill_persisted } else { &self.on_batch_persisted }
-    }
-
     /// Create a new state, or reload it from storage if it's been enabled.
     ///
     /// Not all events are going to be loaded. Only a portion of them. The
@@ -174,7 +158,6 @@ impl RoomEventCacheState {
         pagination_status: SharedObservable<SharedPaginationStatus>,
         back_pagination_queue: Option<BackPaginationQueue>,
         on_batch_persisted: OnBatchPersisted,
-        on_backfill_persisted: OnBatchPersisted,
     ) -> Result<Self, EventCacheError> {
         let linked_chunk_id = LinkedChunkId::Room(&room_id);
 
@@ -241,8 +224,6 @@ impl RoomEventCacheState {
             subscribers_handle: Default::default(),
             back_pagination_queue,
             on_batch_persisted,
-            on_backfill_persisted,
-            is_backfilling: false,
             num_redactions: 0,
         })
     }
@@ -677,7 +658,12 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
             previous = Some(new);
         }
 
-        for items in events.chunks(DEFAULT_CHUNK_CAPACITY) {
+        // Chunks of the size of a page, or a pagination that goes back by a
+        // number of pages would get further than without the backfill. Only the
+        // oldest is smaller, or it wouldn't get as far.
+        let (smaller, full) = events.split_at(events.len() % usize::from(BATCH_SIZE));
+        let full = full.chunks(BATCH_SIZE.into());
+        for items in once(smaller).filter(|items| !items.is_empty()).chain(full) {
             let new = self.state.room_linked_chunk.reserve_chunk_identifier();
             updates.push(Update::NewItemsChunk { previous, new, next: Some(gap_identifier) });
             updates.push(Update::PushItems { at: Position::new(new, 0), items: items.to_vec() });
@@ -688,10 +674,10 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
 
         // The handlers have got the duplicates before, be it as new events or
         // as backfilled ones.
-        let on_backfill_persisted = self.state.on_backfill_persisted.clone();
-        let on_persisted: OnBatchPersisted = Arc::new(move |mut events| {
+        let on_batch_persisted = self.state.on_batch_persisted.clone();
+        let on_persisted: OnBatchPersisted = Arc::new(move |mut events, cause| {
             events.retain(|event| event.event_id().is_none_or(|id| !duplicate_ids.contains(id)));
-            on_backfill_persisted(events)
+            on_batch_persisted(events, cause)
         });
 
         // The store comes first: if it fails, what is in memory still matches.
@@ -700,6 +686,7 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
             OwnedLinkedChunkId::Room(self.state.room_id.clone()),
             &self.state.linked_chunk_update_sender,
             on_persisted,
+            EventHandlerCause::Backfilled,
             updates.clone(),
         )
         .await?;
@@ -733,7 +720,8 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
             &self.store,
             linked_chunk_id,
             &self.state.linked_chunk_update_sender,
-            self.state.on_persisted().clone(),
+            self.state.on_batch_persisted.clone(),
+            EventHandlerCause::Received,
             updates,
         )
         .await
@@ -795,6 +783,11 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
             //
             // Post-process the ephemeral events.
             self.post_process_upserted_events(empty(), read_receipt_event.as_ref()).await?;
+
+            // A backfill may have brought them, so the handlers may still wait
+            // for them.
+            let on_loaded = self.state.on_batch_persisted.clone();
+            on_loaded(events.iter().collect(), EventHandlerCause::Loaded).await;
 
             return Ok((false, Vec::new()));
         }
@@ -941,7 +934,7 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
     where
         I: Iterator<Item = &'i Event>,
     {
-        self.apply_redactions_and_save_bundled_events(events).await?;
+        self.apply_redactions_and_save_bundled_events(events, EventHandlerCause::Received).await?;
 
         self.update_read_receipts(receipt_event).await?;
 
@@ -950,9 +943,12 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
 
     /// The part of [`Self::post_process_upserted_events`] that is also needed
     /// for events that are only in the store.
+    ///
+    /// `cause` is what the event handlers learn for the bundled events.
     pub(super) async fn apply_redactions_and_save_bundled_events<'i, I>(
         &mut self,
         events: I,
+        cause: EventHandlerCause,
     ) -> Result<(), EventCacheError>
     where
         I: Iterator<Item = &'i Event>,
@@ -971,7 +967,7 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
                 // can't be decrypted.
                 #[cfg(feature = "e2e-encryption")]
                 redecryptor::try_decrypt_in_place(&mut bundled_thread, room.as_ref()).await;
-                self.save_events([bundled_thread]).await?;
+                self.save_events_with_cause([bundled_thread], cause).await?;
             }
         }
 
@@ -1158,15 +1154,24 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         &mut self,
         events: impl IntoIterator<Item = Event>,
     ) -> Result<(), EventCacheError> {
+        self.save_events_with_cause(events, EventHandlerCause::Received).await
+    }
+
+    /// Like [`Self::save_events`], and tells the event handlers the cause.
+    pub(in super::super::super) async fn save_events_with_cause(
+        &mut self,
+        events: impl IntoIterator<Item = Event>,
+        cause: EventHandlerCause,
+    ) -> Result<(), EventCacheError> {
         let store = self.store.clone();
         let room_id = self.state.room_id.clone();
-        let on_persisted = self.state.on_persisted().clone();
+        let on_persisted = self.state.on_batch_persisted.clone();
         let events = events.into_iter().collect::<Vec<_>>();
 
         // Spawn a task so the save is uninterrupted by task cancellation.
         spawn(async move {
             if !events.is_empty() {
-                on_persisted(events.iter().collect()).await;
+                on_persisted(events.iter().collect(), cause).await;
             }
 
             for event in &events {

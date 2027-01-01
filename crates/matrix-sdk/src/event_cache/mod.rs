@@ -195,13 +195,39 @@ pub type Result<T> = std::result::Result<T, EventCacheError>;
 /// A callback that will be called every time a decrypted event is persisted to
 /// the event cache.
 #[cfg(target_family = "wasm")]
-pub type EventHandler =
-    Arc<dyn for<'a> Fn(&'a RoomId, &'a TimelineEvent) -> BoxFuture<'a, ()> + 'static>;
+pub type EventHandler = Arc<
+    dyn for<'a> Fn(&'a RoomId, &'a TimelineEvent, EventHandlerCause) -> BoxFuture<'a, ()> + 'static,
+>;
 /// A callback that will be called every time a decrypted event is persisted to
 /// the event cache.
 #[cfg(not(target_family = "wasm"))]
-pub type EventHandler =
-    Arc<dyn for<'a> Fn(&'a RoomId, &'a TimelineEvent) -> BoxFuture<'a, ()> + Send + Sync + 'static>;
+pub type EventHandler = Arc<
+    dyn for<'a> Fn(&'a RoomId, &'a TimelineEvent, EventHandlerCause) -> BoxFuture<'a, ()>
+        + Send
+        + Sync
+        + 'static,
+>;
+
+/// Why an event handler is called, see
+/// [`EventCache::add_event_handler_with_cause`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EventHandlerCause {
+    /// A sync or a pagination has brought the event, or it has changed.
+    Received,
+
+    /// [`EventCache::backfill_room`] has brought the event. It can be one that
+    /// couldn't be decrypted.
+    Backfilled,
+
+    /// A pagination of the room has loaded the event from the store, or a sync
+    /// has brought only events that are stored. Without
+    /// [`EventCache::backfill_room`], they might have received it instead.
+    Loaded,
+
+    /// The event in the store could be decrypted now, or its encryption info
+    /// has changed.
+    Decrypted,
+}
 
 /// Hold handles to the tasks spawn by a [`EventCache`].
 pub struct EventCacheDropHandles {
@@ -382,7 +408,6 @@ impl EventCache {
             running_backfills: Default::default(),
             thread_subscriber_sender,
             event_handlers: Default::default(),
-            backfill_event_handlers: Default::default(),
         });
 
         let drop_handles = Arc::new(EventCacheDropHandles::new(
@@ -445,11 +470,26 @@ impl EventCache {
     /// we try to avoid calling it multiple times when we can.
     ///
     /// It isn't called for the events that [`EventCache::backfill_room`] loads,
-    /// see [`EventCache::add_backfill_event_handler`]. It is called for those
-    /// that couldn't be decrypted then, once they are.
+    /// but it is for those that couldn't be decrypted then, once they are. See
+    /// [`EventCache::add_event_handler_with_cause`] to know of all of them.
     pub fn add_event_handler<F>(&self, handler: F)
     where
         F: for<'a> Fn(&'a RoomId, &'a TimelineEvent) -> BoxFuture<'a, ()>
+            + SendOutsideWasm
+            + SyncOutsideWasm
+            + 'static,
+    {
+        self.add_event_handler_with_cause(move |room_id, event, cause| match cause {
+            EventHandlerCause::Received | EventHandlerCause::Decrypted => handler(room_id, event),
+            EventHandlerCause::Backfilled | EventHandlerCause::Loaded => Box::pin(async {}),
+        });
+    }
+
+    /// Like [`EventCache::add_event_handler`], but the handler is called for
+    /// all the causes, and learns which one it is.
+    pub fn add_event_handler_with_cause<F>(&self, handler: F)
+    where
+        F: for<'a> Fn(&'a RoomId, &'a TimelineEvent, EventHandlerCause) -> BoxFuture<'a, ()>
             + SendOutsideWasm
             + SyncOutsideWasm
             + 'static,
@@ -726,9 +766,6 @@ struct EventCacheInner {
     /// The list of event handlers that will be called when a decrypted event is
     /// persisted.
     event_handlers: Arc<EventHandlersRwLock<Vec<EventHandler>>>,
-
-    /// Like `event_handlers`, for the events that a backfill persists.
-    backfill_event_handlers: Arc<EventHandlersRwLock<Vec<EventHandler>>>,
 }
 
 /// The callback of a room's caches that calls `event_handlers`.
@@ -738,7 +775,7 @@ fn call_event_handlers(
 ) -> OnBatchPersisted {
     let event_handlers = event_handlers.clone();
     let room_id = room_id.to_owned();
-    Arc::new(move |events| {
+    Arc::new(move |events, cause| {
         let event_handlers = event_handlers.clone();
         let room_id = room_id.clone();
         Box::pin(async move {
@@ -749,7 +786,7 @@ fn call_event_handlers(
             let handlers = event_handlers.read().clone();
             for event in events {
                 for handler in &handlers {
-                    handler(&room_id, event).await;
+                    handler(&room_id, event, cause).await;
                 }
             }
         })
@@ -925,7 +962,6 @@ impl EventCacheInner {
                     &self.state,
                     self.back_pagination_queue.get().cloned(),
                     call_event_handlers(&self.event_handlers, room_id),
-                    call_event_handlers(&self.backfill_event_handlers, room_id),
                 )
                 .await?;
 
