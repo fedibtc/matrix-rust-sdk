@@ -57,9 +57,7 @@ use matrix_sdk_base::{
     sleep::sleep,
     timeout::timeout,
 };
-use matrix_sdk_common::{
-    deserialized_responses::ProcessedToDeviceEvent, executor::spawn, locks::Mutex as StdMutex,
-};
+use matrix_sdk_common::{executor::spawn, locks::Mutex as StdMutex};
 use ruma::{
     DeviceId, MilliSecondsSinceUnixEpoch, OwnedDeviceId, OwnedUserId, TransactionId, UserId,
     api::{
@@ -1154,48 +1152,27 @@ impl Encryption {
         self.client.inner.e2ee.encryption_settings
     }
 
-    /// Whether another process received to-device events for this one, for
-    /// [`Self::handle_queued_to_device_events()`].
-    pub async fn has_queued_to_device_events(&self) -> Result<bool> {
-        let olm = self.client.olm_machine().await;
-        let store = olm.as_ref().ok_or(Error::NoOlmMachine)?.store();
-        Ok(!store.queued_to_device_events().await?.is_empty())
-    }
-
-    /// Run the event handlers for the to-device events that another process
-    /// received for this one, oldest first.
+    /// The to-device events that the application still has to handle, oldest
+    /// first.
     ///
-    /// See [`ClientBuilder::with_to_device_queue`]. Call this after that process
-    /// closed the store and before syncing, or these events are handled after
-    /// newer ones.
-    ///
-    /// An event is removed once its handlers have ended. So if this process is
-    /// killed before that, the event is handled again.
+    /// See [`ClientBuilder::with_to_device_queue`].
     ///
     /// [`ClientBuilder::with_to_device_queue`]: crate::ClientBuilder::with_to_device_queue
-    pub async fn handle_queued_to_device_events(&self) -> Result<()> {
-        let _guard = self.client.locks().to_device_queue_lock.lock().await;
+    pub async fn queued_to_device_events(&self) -> Result<Vec<QueuedToDeviceEvent>> {
+        let olm = self.client.olm_machine().await;
+        let store = olm.as_ref().ok_or(Error::NoOlmMachine)?.store();
+        Ok(store.queued_to_device_events().await?)
+    }
 
-        // Handlers may need the `OlmMachine`, so don't hold on to it.
-        let store = {
-            let olm = self.client.olm_machine().await;
-            olm.as_ref().ok_or(Error::NoOlmMachine)?.store().clone()
-        };
-
-        for QueuedToDeviceEvent { event, encryption_info } in store.queued_to_device_events().await?
-        {
-            let event = match encryption_info {
-                Some(encryption_info) => {
-                    ProcessedToDeviceEvent::Decrypted { raw: event, encryption_info }
-                }
-                None => ProcessedToDeviceEvent::PlainText(event),
-            };
-
-            self.client.handle_sync_to_device_events(&[event]).await?;
-            store.remove_oldest_queued_to_device_event().await?;
-        }
-
-        Ok(())
+    /// Remove the oldest of the [`Self::queued_to_device_events()`], once the
+    /// application has handled it.
+    ///
+    /// Only one caller at a time may handle and remove events. A sync can add
+    /// events meanwhile.
+    pub async fn remove_oldest_queued_to_device_event(&self) -> Result<()> {
+        let olm = self.client.olm_machine().await;
+        let store = olm.as_ref().ok_or(Error::NoOlmMachine)?.store();
+        Ok(store.remove_oldest_queued_to_device_event().await?)
     }
 
     /// Get the public ed25519 key of our own device. This is usually what is
@@ -2557,6 +2534,7 @@ impl Encryption {
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use std::{
+        future::pending,
         ops::Not,
         str::FromStr,
         sync::{
@@ -2567,8 +2545,6 @@ mod tests {
     };
 
     use futures_util::future::join;
-    use matrix_sdk_base::crypto::store::types::QueuedToDeviceEvent;
-    use matrix_sdk_common::{deserialized_responses::EncryptionInfo, locks::Mutex as StdMutex};
     use matrix_sdk_test::{
         DEFAULT_TEST_ROOM_ID, JoinedRoomBuilder, SyncResponseBuilder, async_test,
         event_factory::EventFactory,
@@ -2602,63 +2578,32 @@ mod tests {
     };
 
     #[async_test]
-    async fn test_handle_queued_to_device_events() {
-        let client = logged_in_client(None).await;
-        let queue = json!([
-            {
-                "event": {
-                    "type": "org.example.custom",
-                    "sender": "@alice:example.org",
-                    "content": { "nonce": 1 },
-                },
-                "encryption_info": {
-                    "sender": "@alice:example.org",
-                    "sender_device": "ALICE",
-                    "algorithm_info": {
-                        "OlmV1Curve25519AesSha2": { "curve25519_public_key_base64": "abc" },
-                    },
-                    "verification_state": "Verified",
-                },
-            },
-            {
-                "event": {
-                    "type": "org.example.custom",
-                    "sender": "@bob:example.org",
-                    "content": { "nonce": 2 },
-                },
-                "encryption_info": null,
-            },
-        ]);
-        let store = client.olm_machine().await.as_ref().unwrap().store().clone();
-        store
-            .set_custom_value(QueuedToDeviceEvent::STORE_KEY, serde_json::to_vec(&queue).unwrap())
-            .await
-            .unwrap();
-
-        let handled = Arc::new(StdMutex::new(Vec::new()));
-        client.add_event_handler({
-            let handled = handled.clone();
-            let store = store.clone();
-            move |event: Raw<AnyToDeviceEvent>, info: Option<EncryptionInfo>| async move {
-                // The event is still in the store while we handle it.
-                let queued = store.queued_to_device_events().await.unwrap().len();
-                let content: serde_json::Value = event.get_field("content").unwrap().unwrap();
-                handled.lock().push((content["nonce"].as_u64().unwrap(), info.is_some(), queued));
-            }
+    async fn test_queued_to_device_event_stays_until_it_is_removed() {
+        let server = MatrixMockServer::new().await;
+        let client = server
+            .client_builder()
+            .on_builder(|builder| builder.with_to_device_queue(["org.example.custom"]))
+            .build()
+            .await;
+        client.add_event_handler(async |_: Raw<AnyToDeviceEvent>, client: Client| {
+            // It is stored already, and this process is killed here.
+            assert_eq!(client.encryption().queued_to_device_events().await.unwrap().len(), 1);
+            pending::<()>().await;
         });
 
-        // Two calls at the same time don't handle an event twice.
-        let encryption = client.encryption();
-        let (first, second) = join(
-            encryption.handle_queued_to_device_events(),
-            encryption.handle_queued_to_device_events(),
-        )
-        .await;
-        first.unwrap();
-        second.unwrap();
+        let sync = server.mock_sync().ok_and_run(&client, |builder| {
+            builder.add_to_device_event(json!({
+                "type": "org.example.custom",
+                "sender": "@alice:example.org",
+                "content": {},
+            }));
+        });
+        timeout(Duration::from_secs(1), sync).await.unwrap_err();
 
-        assert_eq!(*handled.lock(), [(1, true, 2), (2, false, 1)]);
-        assert!(store.queued_to_device_events().await.unwrap().is_empty());
+        let encryption = client.encryption();
+        assert_eq!(encryption.queued_to_device_events().await.unwrap().len(), 1);
+        encryption.remove_oldest_queued_to_device_event().await.unwrap();
+        assert!(encryption.queued_to_device_events().await.unwrap().is_empty());
     }
 
     /// Reopens the stores of Alice while she waits for an answer to a request

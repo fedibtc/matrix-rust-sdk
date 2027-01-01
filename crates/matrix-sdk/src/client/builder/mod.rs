@@ -136,7 +136,7 @@ pub struct ClientBuilder {
     #[cfg(feature = "e2e-encryption")]
     cross_signing_secret_sharing_enabled: bool,
     #[cfg(feature = "e2e-encryption")]
-    to_device_queue_enabled: bool,
+    to_device_queue: Vec<String>,
     #[cfg(feature = "e2e-encryption")]
     enable_share_history_on_invite: bool,
     enable_automatic_back_pagination: bool,
@@ -183,7 +183,7 @@ impl ClientBuilder {
             #[cfg(feature = "e2e-encryption")]
             cross_signing_secret_sharing_enabled: true,
             #[cfg(feature = "e2e-encryption")]
-            to_device_queue_enabled: false,
+            to_device_queue: Vec::new(),
             #[cfg(feature = "e2e-encryption")]
             enable_share_history_on_invite: true,
             enable_automatic_back_pagination: false,
@@ -590,21 +590,25 @@ impl ClientBuilder {
         self
     }
 
-    /// Configure whether the [`Client`] should also put the to-device events
-    /// that the SDK doesn't handle itself into a queue in the crypto store.
+    /// Configure the custom types of to-device events that the [`Client`]
+    /// should also put into a queue in the crypto store.
     ///
-    /// Enable this in a process that syncs on behalf of the application, like
-    /// a notification extension, and that doesn't handle these events. The
-    /// server sends each of them only once, so without this they would be lost.
-    /// The application has to call
-    /// [`Encryption::handle_queued_to_device_events()`] afterwards.
+    /// The server sends each event only once. An event handler misses it if the
+    /// process is killed before the handler has ended, or if another process
+    /// received it, like a notification extension. An event of these types
+    /// stays in [`Encryption::queued_to_device_events()`] until the application
+    /// removes it. Event handlers are still called for it, as soon as it is
+    /// stored.
     ///
-    /// Disabled (`false`) by default.
+    /// None are queued by default.
     ///
-    /// [`Encryption::handle_queued_to_device_events()`]: crate::encryption::Encryption::handle_queued_to_device_events
+    /// [`Encryption::queued_to_device_events()`]: crate::encryption::Encryption::queued_to_device_events
     #[cfg(feature = "e2e-encryption")]
-    pub fn with_to_device_queue(mut self, enabled: bool) -> Self {
-        self.to_device_queue_enabled = enabled;
+    pub fn with_to_device_queue<T: Into<String>>(
+        mut self,
+        event_types: impl IntoIterator<Item = T>,
+    ) -> Self {
+        self.to_device_queue = event_types.into_iter().map(Into::into).collect();
         self
     }
 
@@ -734,7 +738,7 @@ impl ClientBuilder {
                 client.decryption_settings = self.decryption_settings;
                 client.cross_signing_secret_sharing_enabled =
                     self.cross_signing_secret_sharing_enabled;
-                client.to_device_queue_enabled = self.to_device_queue_enabled;
+                client.to_device_queue = self.to_device_queue;
             }
 
             #[cfg(feature = "experimental-x509-identity-verification")]

@@ -149,10 +149,10 @@ pub struct BaseClient {
     #[cfg(feature = "e2e-encryption")]
     pub cross_signing_secret_sharing_enabled: bool,
 
-    /// Whether the `OlmMachine` should also put the to-device events that it
-    /// doesn't handle itself into a queue in the store.
+    /// The custom types of to-device events that the `OlmMachine` should also
+    /// put into a queue in the store.
     #[cfg(feature = "e2e-encryption")]
-    pub to_device_queue_enabled: bool,
+    pub to_device_queue: Vec<String>,
 
     /// If the client should handle verification events received when syncing.
     #[cfg(feature = "e2e-encryption")]
@@ -255,7 +255,7 @@ impl BaseClient {
             #[cfg(feature = "e2e-encryption")]
             cross_signing_secret_sharing_enabled: true,
             #[cfg(feature = "e2e-encryption")]
-            to_device_queue_enabled: false,
+            to_device_queue: Vec::new(),
             #[cfg(feature = "e2e-encryption")]
             handle_verification_events: true,
             #[cfg(all(feature = "e2e-encryption", feature = "unstable-msc4354"))]
@@ -300,7 +300,7 @@ impl BaseClient {
             room_key_recipient_strategy: self.room_key_recipient_strategy.clone(),
             decryption_settings: self.decryption_settings.clone(),
             cross_signing_secret_sharing_enabled: self.cross_signing_secret_sharing_enabled,
-            to_device_queue_enabled: self.to_device_queue_enabled,
+            to_device_queue: self.to_device_queue.clone(),
             handle_verification_events,
             #[cfg(feature = "unstable-msc4354")]
             sticky_redecryptor: Default::default(),
@@ -487,7 +487,7 @@ impl BaseClient {
             .with_crypto_store(self.crypto_store.clone())
             .with_custom_account(custom_account)
             .with_cross_signing_secret_sharing(self.cross_signing_secret_sharing_enabled)
-            .with_to_device_queue(self.to_device_queue_enabled);
+            .with_to_device_queue(self.to_device_queue.clone());
 
         #[cfg(feature = "experimental-x509-identity-verification")]
         let builder = builder

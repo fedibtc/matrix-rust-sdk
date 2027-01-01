@@ -127,9 +127,10 @@ impl QueuedToDeviceEvent {
     /// The key of the queue among the custom values of a store.
     pub const STORE_KEY: &str = "queued_to_device_events";
 
-    /// Returns `None` if the event couldn't be decrypted or is of a type that
-    /// the [`OlmMachine`](crate::OlmMachine) handles itself.
-    pub(crate) fn new(processed: &ProcessedToDeviceEvent) -> Option<Self> {
+    /// Returns `None` if the event couldn't be decrypted, isn't of one of the
+    /// `event_types`, or is of a type that the
+    /// [`OlmMachine`](crate::OlmMachine) handles itself.
+    pub(crate) fn new(processed: &ProcessedToDeviceEvent, event_types: &[String]) -> Option<Self> {
         let (event, encryption_info) = match processed {
             ProcessedToDeviceEvent::Decrypted { raw, encryption_info } => {
                 (raw, Some(encryption_info.clone()))
@@ -140,8 +141,11 @@ impl QueuedToDeviceEvent {
             }
         };
 
-        matches!(event.deserialize_as(), Ok(ToDeviceEvents::Custom(_)))
-            .then(|| Self { event: event.clone(), encryption_info })
+        let event_type = event.get_field::<String>("type").ok()??;
+
+        (event_types.contains(&event_type)
+            && matches!(event.deserialize_as(), Ok(ToDeviceEvents::Custom(_))))
+        .then(|| Self { event: event.clone(), encryption_info })
     }
 
     /// Read the stored queue.

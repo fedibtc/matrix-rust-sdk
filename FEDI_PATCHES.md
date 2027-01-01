@@ -182,6 +182,14 @@ Each entry says why Fedi needs the patch, what it changes, and when it can be dr
 - **Change:** adds `SecretStore::export_cross_signing_keys`, which uploads only the cross-signing keys, and only if they differ from the saved ones.
 - **Drop when:** Fedi removes the repair, or upstream has such a method.
 
+### Keep chosen to-device events until they are handled
+
+`4f3fcf340`, `207220233`, and the commit that added this entry
+
+- **Why:** the server sends each to-device event only once. The SDK stores the position of the sync before the event handlers ran, so an event was lost if the app was killed in between. An iPhone's notification extension, which syncs while the app is closed, can't handle Fedi's events at all.
+- **Change:** adds `with_to_device_queue` to the client builder. Events of the types given there are stored in the same write as the position, and stay until the app removes them with `Encryption::remove_oldest_queued_to_device_event`.
+- **Drop when:** upstream has an event handler that gets an event again after a kill, for events from another process, too.
+
 ## Direct messages
 
 ### Keep m.direct complete when joining an invite

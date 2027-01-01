@@ -127,17 +127,17 @@ struct RoomKey {
 }
 
 async fn load_machine(user_id: &UserId, store: &PersistentMemoryStore) -> OlmMachine {
-    load_machine_with_queue(user_id, store, false).await
+    load_machine_with_queue(user_id, store, &[]).await
 }
 
 async fn load_machine_with_queue(
     user_id: &UserId,
     store: &PersistentMemoryStore,
-    to_device_queue: bool,
+    to_device_queue: &[&str],
 ) -> OlmMachine {
     OlmMachineBuilder::new(user_id, bob_device_id())
         .with_crypto_store(store.clone())
-        .with_to_device_queue(to_device_queue)
+        .with_to_device_queue(to_device_queue.iter().map(|t| t.to_string()).collect())
         .build()
         .await
         .unwrap()
@@ -298,14 +298,16 @@ async fn test_own_device_change_during_sync_does_not_reset_olm_session() {
     }
 }
 
-/// Bob's machine only stores the events for the application. It is killed before
-/// a write, at every possible one. The application then finds each event once,
-/// in order, and no event that the machine handled itself.
+/// `m.dummy` can't be queued, as the machine handles it itself.
+const QUEUED: &[&str] = &["org.example.custom", "m.dummy"];
+
+/// Bob's machine is killed before a write, at every possible one. The
+/// application then finds each event of its types once, in order.
 #[async_test]
 async fn test_queued_events_survive_kill_exactly_once() {
     for writes in 0..MAX_WRITES {
         let mut pair = Pair::new(alice_id(), super::user_id(), false).await;
-        pair.bob = load_machine_with_queue(pair.bob.user_id(), &pair.bob_store, true).await;
+        pair.bob = load_machine_with_queue(pair.bob.user_id(), &pair.bob_store, QUEUED).await;
 
         let custom = |nonce: u32| json!({ "nonce": nonce });
         let key = pair.share_room_key(room_one()).await;
@@ -317,12 +319,13 @@ async fn test_queued_events_survive_kill_exactly_once() {
             }))
             .unwrap(),
             dummy_event(&pair.alice, &pair.bob).await,
+            encrypted_event(&pair.alice, &pair.bob, "org.example.other", custom(0)).await,
             encrypted_event(&pair.alice, &pair.bob, "org.example.custom", custom(3)).await,
         ];
 
         let completed = pair.receive_and_stop(&events, writes);
         assert!(completed || writes < MAX_WRITES - 1, "MAX_WRITES is too low");
-        pair.bob = load_machine_with_queue(pair.bob.user_id(), &pair.bob_store, true).await;
+        pair.bob = load_machine_with_queue(pair.bob.user_id(), &pair.bob_store, QUEUED).await;
 
         // The server sends the events again only if the position wasn't stored.
         if pair.bob.store().next_batch_token().await.unwrap().is_none() {
@@ -347,6 +350,39 @@ async fn test_queued_events_survive_kill_exactly_once() {
         );
         assert!(pair.bob_has(&key).await);
     }
+}
+
+/// The application removes an event while a sync adds one.
+#[async_test]
+async fn test_removing_a_queued_event_keeps_one_that_arrives() {
+    let mut pair = Pair::new(alice_id(), super::user_id(), false).await;
+    pair.bob = load_machine_with_queue(pair.bob.user_id(), &pair.bob_store, QUEUED).await;
+    let custom = |nonce: u32| {
+        json_convert(&json!({
+            "sender": alice_id(), "type": "org.example.custom", "content": { "nonce": nonce },
+        }))
+        .unwrap()
+    };
+    receive(&pair.bob, &[custom(1)]).await;
+
+    // The sync is about to write.
+    let store = pair.bob.store().clone();
+    let resume = pair.bob_store.pause_next_write(PausePoint::BeforeWrite);
+    let events = [custom(2)];
+    let mut sync = pin!(receive(&pair.bob, &events));
+    assert!(run_until_blocked(&mut sync).await.is_none());
+
+    // The removal reads and writes the queue, so it must wait.
+    let mut remove = pin!(store.remove_oldest_queued_to_device_event());
+    assert!(run_until_blocked(&mut remove).await.is_none());
+
+    resume.send(()).unwrap();
+    sync.await;
+    remove.await.unwrap();
+
+    let queued = store.queued_to_device_events().await.unwrap();
+    let content: Value = queued[0].event.get_field("content").unwrap().unwrap();
+    assert_eq!((queued.len(), &content["nonce"]), (1, &json!(2)));
 }
 
 /// Without the option, the events are only returned.

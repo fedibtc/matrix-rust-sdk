@@ -243,11 +243,6 @@ pub(crate) struct ClientLocks {
     #[cfg(feature = "e2e-encryption")]
     pub(crate) backup_modify_lock: Mutex<()>,
 
-    /// Lock ensuring that each queued to-device event is handled and removed
-    /// only once.
-    #[cfg(feature = "e2e-encryption")]
-    pub(crate) to_device_queue_lock: Mutex<()>,
-
     /// Lock ensuring that only one method at a time checks whether a backup
     /// exists and creates one if it doesn't.
     ///

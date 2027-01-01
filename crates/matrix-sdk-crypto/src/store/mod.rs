@@ -749,8 +749,7 @@ impl Store {
         self.inner.store.save_changes(changes).await
     }
 
-    /// The to-device events that another process stored for the application,
-    /// oldest first.
+    /// The to-device events that were stored for the application, oldest first.
     ///
     /// See [`OlmMachineBuilder::with_to_device_queue`].
     ///
@@ -762,9 +761,11 @@ impl Store {
 
     /// Remove the oldest of the [`Self::queued_to_device_events`].
     ///
-    /// This must not run at the same time as anything that adds or removes such
-    /// an event.
+    /// A sync on the same [`OlmMachine`](crate::OlmMachine) can add events at
+    /// the same time. Another process must not have the store open.
     pub async fn remove_oldest_queued_to_device_event(&self) -> Result<()> {
+        // A `StoreTransaction`, which adds events, holds this as well.
+        let _cache = self.inner.cache.write().await;
         let mut queue = self.queued_to_device_events().await?;
 
         if queue.len() <= 1 {
