@@ -1151,6 +1151,7 @@ mod test {
 
     use matrix_sdk_base::crypto::{
         GossipRequest, GossippedSecret, SecretInfo,
+        olm::InboundGroupSession,
         store::types::Changes,
         types::events::{
             olm_v1::{DecryptedSecretSendEvent, OlmV1Keys},
@@ -1161,10 +1162,11 @@ mod test {
     #[cfg(feature = "experimental-push-secrets")]
     use ruma::{device_id, user_id};
     use serde_json::json;
+    use tokio::time::timeout;
     use vodozemac::Curve25519PublicKey;
     use wiremock::{
-        Mock, MockServer, ResponseTemplate,
-        matchers::{header, method, path},
+        Mock, MockServer, Request, ResponseTemplate,
+        matchers::{header, method, path, path_regex},
     };
 
     use super::*;
@@ -1376,6 +1378,89 @@ mod test {
         .await;
 
         server.verify().await;
+    }
+
+    /// Reopens the stores, and so replaces the `OlmMachine`, while `download`
+    /// waits for the server. That then answers with what `answer` makes of the
+    /// key of a session.
+    async fn check_reopen_during_download<F>(
+        answer: impl FnOnce(&str, serde_json::Value) -> serde_json::Value,
+        download: impl FnOnce(Backups, OwnedRoomId, String) -> F,
+    ) where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let session = InboundGroupSession::from_export(&room_key()).unwrap();
+        let (room_id, session_id) = (session.room_id().to_owned(), session.session_id().to_owned());
+
+        let key = BackupDecryptionKey::new();
+        let key_data = key.megolm_v1_public_key().encrypt(session).await.unwrap();
+        let answer = answer(&session_id, serde_json::to_value(key_data).unwrap());
+        client
+            .olm_machine()
+            .await
+            .as_ref()
+            .unwrap()
+            .backup_machine()
+            .save_decryption_key(Some(key), Some("1".to_owned()))
+            .await
+            .unwrap();
+
+        // The server answers only when we say so.
+        let (requested_sender, mut requested) = tokio::sync::mpsc::unbounded_channel();
+        let (go, go_receiver) = std::sync::mpsc::channel::<()>();
+        let go_receiver = std::sync::Mutex::new(go_receiver);
+        Mock::given(method("GET"))
+            .and(path_regex("^/_matrix/client/.*/room_keys/keys/"))
+            .respond_with(move |_: &Request| {
+                let _ = requested_sender.send(());
+                let _ = go_receiver.lock().unwrap().recv();
+                ResponseTemplate::new(200).set_body_json(&answer)
+            })
+            .expect(1)
+            .mount(server.server())
+            .await;
+
+        let limit = Duration::from_secs(10);
+        let task = tokio::spawn(download(
+            client.encryption().backups(),
+            room_id.clone(),
+            session_id.clone(),
+        ));
+        timeout(limit, requested.recv()).await.unwrap().unwrap();
+
+        client.pause().await.unwrap();
+        timeout(limit, client.reopen()).await.expect("reopening waits for the server").unwrap();
+        go.send(()).unwrap();
+        timeout(limit, task).await.expect("the download hangs").unwrap();
+
+        // The new machine has the key.
+        let olm_machine = client.olm_machine().await;
+        let store = olm_machine.as_ref().unwrap().store();
+        assert!(store.get_inbound_group_session(&room_id, &session_id).await.unwrap().is_some());
+    }
+
+    #[async_test]
+    async fn test_reopen_during_download_of_room_keys_for_room() {
+        check_reopen_during_download(
+            |session_id, key_data| json!({ "sessions": { session_id: key_data } }),
+            |backups, room_id, _| async move {
+                backups.download_room_keys_for_room(&room_id).await.unwrap();
+            },
+        )
+        .await;
+    }
+
+    #[async_test]
+    async fn test_reopen_during_download_of_room_key() {
+        check_reopen_during_download(
+            |_, key_data| key_data,
+            |backups, room_id, session_id| async move {
+                assert!(backups.download_room_key(&room_id, &session_id).await.unwrap());
+            },
+        )
+        .await;
     }
 
     #[async_test]

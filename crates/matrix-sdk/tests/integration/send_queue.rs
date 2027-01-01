@@ -2016,6 +2016,119 @@ async fn test_unrecoverable_errors() {
     assert!(client.send_queue().is_enabled());
 }
 
+/// A send fails because the queue was turned off and the stores closed while it
+/// went on, which is no fault of the message.
+#[cfg(feature = "sqlite")]
+#[async_test]
+async fn test_send_interrupted_by_pause_goes_out_once_after_resume() {
+    let mock = MatrixMockServer::new().await;
+
+    let tempdir = tempfile::tempdir().unwrap();
+    let client = mock
+        .client_builder()
+        .on_builder(|builder| builder.sqlite_store(tempdir.path(), None))
+        .build()
+        .await;
+    let room = mock.sync_joined_room(&client, room_id!("!a:b.c")).await;
+
+    let q = room.send_queue();
+    let mut global_watch = client.send_queue().subscribe();
+    let mut errors = client.send_queue().subscribe_errors();
+    let (_, mut watch) = q.subscribe().await.unwrap();
+
+    // Before it sends, the queue asks whether the room is encrypted. The server
+    // answers only when we say so.
+    let (requested_sender, mut requested) = tokio::sync::mpsc::unbounded_channel();
+    let (answer, answer_receiver) = std::sync::mpsc::channel::<()>();
+    let answer_receiver = std::sync::Mutex::new(answer_receiver);
+    mock.mock_room_state_encryption()
+        .respond_with(move |_: &Request| {
+            let _ = requested_sender.send(());
+            let _ = answer_receiver.lock().unwrap().recv();
+            ResponseTemplate::new(404).set_body_json(json!({
+                "errcode": "M_NOT_FOUND",
+                "error": "No such state",
+            }))
+        })
+        .mock_once()
+        .with_priority(1)
+        .mount()
+        .await;
+    mock.mock_room_state_encryption().plain().mount().await;
+    mock.mock_room_send().ok(event_id!("$1")).expect(1).mount().await;
+
+    q.send(RoomMessageEventContent::text_plain("hello").into()).await.unwrap();
+    let (txn, _) = assert_update!((global_watch, watch) => local echo { body = "hello" });
+    timeout(Duration::from_secs(10), requested.recv()).await.unwrap().unwrap();
+
+    client.pause().await.unwrap();
+    answer.send(()).unwrap();
+
+    // The answer can't be stored.
+    let error = assert_update!((global_watch, watch) => error { recoverable=true, txn=txn });
+    assert_matches!(&*error, matrix_sdk::Error::StateStore(_));
+    assert!(errors.recv().await.unwrap().is_recoverable);
+    assert!(!q.is_enabled());
+
+    client.resume().await.unwrap();
+
+    assert_update!((global_watch, watch) => sent { txn=txn, event_id=event_id!("$1") });
+
+    // And that was the only time.
+    sleep(Duration::from_millis(300)).await;
+    assert!(watch.is_empty());
+    assert!(errors.is_empty());
+    assert!(q.subscribe().await.unwrap().0.is_empty());
+}
+
+/// An error that isn't the server's either, but lasts.
+#[cfg(feature = "e2e-encryption")]
+#[async_test]
+async fn test_permanent_local_error_wedges_while_enabled() {
+    use matrix_sdk_base::{crypto::CollectStrategy, store::QueueWedgeError};
+
+    let mock = MatrixMockServer::new().await;
+
+    // Without cross-signing, nothing can be encrypted with this strategy.
+    let client = mock
+        .client_builder()
+        .on_builder(|builder| {
+            builder.with_room_key_recipient_strategy(CollectStrategy::IdentityBasedStrategy)
+        })
+        .build()
+        .await;
+    let room = mock.sync_joined_room(&client, room_id!("!a:b.c")).await;
+
+    mock.mock_room_state_encryption().encrypted().mount().await;
+    mock.mock_get_members().ok(vec![]).mount().await;
+    mock.mock_room_send().ok(event_id!("$1")).expect(0).mount().await;
+
+    let q = room.send_queue();
+    let mut global_watch = client.send_queue().subscribe();
+    let mut errors = client.send_queue().subscribe_errors();
+    let (_, mut watch) = q.subscribe().await.unwrap();
+
+    q.send(RoomMessageEventContent::text_plain("hello").into()).await.unwrap();
+    let (txn, _) = assert_update!((global_watch, watch) => local echo { body = "hello" });
+
+    let error = assert_update!((global_watch, watch) => error { recoverable=false, txn=txn });
+    assert_matches!(&*error, matrix_sdk::Error::OlmError(_));
+    assert!(!errors.recv().await.unwrap().is_recoverable);
+
+    // The message is marked as failed, and the queue stays on.
+    assert!(q.is_enabled());
+    let (local_echoes, _) = q.subscribe().await.unwrap();
+    assert_let!([LocalEcho { transaction_id, content }] = local_echoes.as_slice());
+    assert_eq!(*transaction_id, txn);
+    assert_matches!(
+        content,
+        LocalEchoContent::Event {
+            send_error: Some(QueueWedgeError::CrossVerificationRequired),
+            ..
+        }
+    );
+}
+
 #[async_test]
 async fn test_unwedge_unrecoverable_errors() {
     let mock = MatrixMockServer::new().await;
