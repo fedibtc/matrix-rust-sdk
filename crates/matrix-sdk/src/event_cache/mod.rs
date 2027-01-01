@@ -379,6 +379,7 @@ impl EventCache {
             redecryption_channels,
             enable_automatic_back_pagination,
             back_pagination_queue: OnceLock::new(),
+            running_backfills: Default::default(),
             thread_subscriber_sender,
             event_handlers: Default::default(),
             backfill_event_handlers: Default::default(),
@@ -717,6 +718,10 @@ struct EventCacheInner {
     /// Deferred initialization: spawned at subscription time, if
     /// `enable_automatic_back_pagination` is set.
     back_pagination_queue: OnceLock<BackPaginationQueue>,
+
+    /// Each backfill holds a read guard for as long as it runs. See
+    /// [`EventCache::stop_backfills`].
+    running_backfills: Arc<RwLock<()>>,
 
     /// The list of event handlers that will be called when a decrypted event is
     /// persisted.

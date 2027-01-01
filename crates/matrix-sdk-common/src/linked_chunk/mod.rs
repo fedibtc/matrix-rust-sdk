@@ -830,6 +830,18 @@ impl<const CAP: usize, Item, Gap> LinkedChunk<CAP, Item, Gap> {
         Ok(position_of_next)
     }
 
+    /// Reserve an identifier for a chunk that is going to be added to the store
+    /// only, before the chunks that are loaded.
+    pub fn reserve_chunk_identifier(&self) -> ChunkIdentifier {
+        self.chunk_identifier_generator.next()
+    }
+
+    /// Tell the first loaded chunk that another chunk precedes it in the store
+    /// from now on.
+    pub fn set_lazy_previous(&mut self, lazy_previous: Option<ChunkIdentifier>) {
+        self.links.first_chunk_mut().lazy_previous = lazy_previous;
+    }
+
     /// Replace the gap identified by `chunk_identifier`, by items.
     ///
     /// Because the `chunk_identifier` can represent non-gap chunk, this method
