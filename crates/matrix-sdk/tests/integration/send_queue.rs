@@ -2018,7 +2018,7 @@ async fn test_unrecoverable_errors() {
 
 /// A send fails because the queue was turned off and the stores closed while it
 /// went on, which is no fault of the message.
-#[cfg(feature = "sqlite")]
+#[cfg(all(feature = "sqlite", feature = "e2e-encryption"))]
 #[async_test]
 async fn test_send_interrupted_by_pause_goes_out_once_after_resume() {
     let mock = MatrixMockServer::new().await;
