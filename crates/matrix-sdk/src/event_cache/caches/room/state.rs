@@ -43,7 +43,7 @@ use super::super::super::redecryptor::MaybeResolvedEvent;
 use super::{
     super::{
         super::{
-            EventCacheError,
+            EventCacheError, EventsOrigin,
             back_pagination_queue::BackPaginationQueue,
             deduplicator::{DeduplicationOutcome, filter_duplicate_events},
             persistence::{
@@ -52,7 +52,7 @@ use super::{
             },
             states::{ReloadPreprocessing, StateLockReadGuard, StateLockWriteGuard},
         },
-        EventLocation,
+        EventLocation, TimelineVectorDiffs,
         event_linked_chunk::EventLinkedChunk,
         pagination::SharedPaginationStatus,
         read_receipts::{
@@ -60,7 +60,8 @@ use super::{
         },
         subscriber::SubscribersHandle,
     },
-    OnBatchPersisted, RFindMapOutcome, RoomEventCacheLinkedChunkUpdate, RoomEventCacheUpdateSender,
+    OnBatchPersisted, RFindMapOutcome, RoomEventCacheLinkedChunkUpdate, RoomEventCacheUpdate,
+    RoomEventCacheUpdateSender,
     sent_events::SentEvents,
     sort_positions_descending,
 };
@@ -124,9 +125,25 @@ pub struct RoomEventCacheState {
 
     /// The callback to fire when a batch of events has been persisted.
     on_batch_persisted: OnBatchPersisted,
+
+    /// The callback to fire instead of `on_batch_persisted` when the events
+    /// come from a backfill.
+    on_backfill_persisted: OnBatchPersisted,
+
+    /// Whether the change that is being made under the lock is a backfill's,
+    /// see [`super::super::super::EventCache::backfill_room`].
+    pub(super) is_backfilling: bool,
+
+    /// Whether a backfill may have loaded some of the events in memory.
+    pub(super) has_backfilled: bool,
 }
 
 impl RoomEventCacheState {
+    /// The callback to fire for the change that is being made.
+    fn on_persisted(&self) -> &OnBatchPersisted {
+        if self.is_backfilling { &self.on_backfill_persisted } else { &self.on_batch_persisted }
+    }
+
     /// Create a new state, or reload it from storage if it's been enabled.
     ///
     /// Not all events are going to be loaded. Only a portion of them. The
@@ -150,6 +167,7 @@ impl RoomEventCacheState {
         pagination_status: SharedObservable<SharedPaginationStatus>,
         back_pagination_queue: Option<BackPaginationQueue>,
         on_batch_persisted: OnBatchPersisted,
+        on_backfill_persisted: OnBatchPersisted,
     ) -> Result<Self, EventCacheError> {
         let linked_chunk_id = LinkedChunkId::Room(&room_id);
 
@@ -216,6 +234,9 @@ impl RoomEventCacheState {
             subscribers_handle: Default::default(),
             back_pagination_queue,
             on_batch_persisted,
+            on_backfill_persisted,
+            is_backfilling: false,
+            has_backfilled: false,
         })
     }
 
@@ -431,6 +452,8 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
     /// Otherwise, returns `None`.
     #[instrument(skip(self))]
     async fn shrink_to_last_reloaded_chunk(&mut self) -> Result<(), EventCacheError> {
+        self.state.has_backfilled = false;
+
         // Attempt to load the last chunk.
         let linked_chunk_id = LinkedChunkId::Room(&self.state.room_id);
 
@@ -532,6 +555,26 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         }
     }
 
+    /// Unload all the chunks except for the last one, even if there are
+    /// subscribers, which get the corresponding update. This cancels an ongoing
+    /// pagination.
+    pub async fn unload_previous_chunks(&mut self) -> Result<(), EventCacheError> {
+        self.shrink_to_last_reloaded_chunk().await?;
+
+        let diffs = self.state.room_linked_chunk.updates_as_vector_diffs();
+        if !diffs.is_empty() {
+            self.state.update_sender.send(
+                RoomEventCacheUpdate::UpdateTimelineEvents(TimelineVectorDiffs {
+                    diffs,
+                    origin: EventsOrigin::Cache,
+                }),
+                None,
+            );
+        }
+
+        Ok(())
+    }
+
     /// Remove events by their position, in `EventLinkedChunk` and in
     /// `EventCacheStore`.
     ///
@@ -614,7 +657,7 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
             &self.store,
             linked_chunk_id,
             &self.state.linked_chunk_update_sender,
-            self.state.on_batch_persisted.clone(),
+            self.state.on_persisted().clone(),
             updates,
         )
         .await
@@ -885,7 +928,9 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
             &self.state.room_linked_chunk,
             &event_filter,
             &mut read_receipts,
-            self.state.back_pagination_queue.as_ref(),
+            // A backfill goes past the unread events on purpose. Each of its
+            // pages would else ask for a pagination to look for them.
+            self.state.back_pagination_queue.as_ref().filter(|_| !self.state.is_backfilling),
         )
         .await;
 
@@ -1025,13 +1070,13 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
     ) -> Result<(), EventCacheError> {
         let store = self.store.clone();
         let room_id = self.state.room_id.clone();
-        let on_batch_persisted = self.state.on_batch_persisted.clone();
+        let on_persisted = self.state.on_persisted().clone();
         let events = events.into_iter().collect::<Vec<_>>();
 
         // Spawn a task so the save is uninterrupted by task cancellation.
         spawn(async move {
             if !events.is_empty() {
-                on_batch_persisted(events.iter().collect()).await;
+                on_persisted(events.iter().collect()).await;
             }
 
             for event in &events {
