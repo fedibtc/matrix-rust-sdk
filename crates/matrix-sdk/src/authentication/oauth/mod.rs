@@ -1251,7 +1251,7 @@ impl OAuth {
         macro_rules! fail {
             ($lock:expr, $err:expr) => {
                 let error = $err;
-                *$lock = Err(error.clone());
+                *$lock = Some(Err(error.clone()));
                 return Err(error);
             };
         }
@@ -1264,7 +1264,7 @@ impl OAuth {
             debug!("another refresh is happening, waiting for result.");
             // There's already a request to refresh happening in the same
             // process. Wait for it to finish.
-            let res = client.auth_ctx().refresh_token_lock.lock().await.clone();
+            let res = client.auth_ctx().refresh_token_lock.lock().await.clone().unwrap_or(Ok(()));
             debug!("other refresh is a {}", if res.is_ok() { "success" } else { "failure " });
             return res;
         };
@@ -1319,7 +1319,7 @@ impl OAuth {
                     // update fast enough. In the worst case, we'll do another
                     // refresh Soon™.
                     tracing::info!("other process handled refresh for us, assuming success");
-                    *refresh_status_guard = Ok(());
+                    *refresh_status_guard = Some(Ok(()));
                     return Ok(());
                 }
 
@@ -1361,7 +1361,7 @@ impl OAuth {
             {
                 Ok(()) => {
                     debug!("success refreshing a token");
-                    *refresh_status_guard = Ok(());
+                    *refresh_status_guard = Some(Ok(()));
                     Ok(())
                 }
 

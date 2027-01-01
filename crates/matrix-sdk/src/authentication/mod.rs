@@ -100,15 +100,16 @@ pub(crate) struct AuthCtx {
     /// `M_UNKNOWN_TOKEN` error is encountered.
     pub(crate) handle_refresh_tokens: bool,
 
-    /// Lock making sure we're only doing one token refresh at a time.
-    refresh_token_lock: Arc<AsyncMutex<Result<(), RefreshTokenError>>>,
+    /// Lock making sure we're only doing one token refresh at a time. Holds the
+    /// result of the last one, or `None` if it was given up.
+    refresh_token_lock: Arc<AsyncMutex<Option<Result<(), RefreshTokenError>>>>,
 
     /// Read during a refresh with the native Matrix authentication API, written
     /// by [`MatrixAuth::pause_token_refresh()`].
     refresh_pause: Arc<AsyncRwLock<()>>,
 
-    /// Notified when [`MatrixAuth::pause_token_refresh()`] waits for
-    /// `refresh_pause`.
+    /// Notified when [`MatrixAuth::pause_token_refresh()`] has waited long
+    /// enough for `refresh_pause`.
     refresh_pause_wanted: Notify,
 
     /// Session change publisher. Allows the subscriber to handle changes to the
@@ -151,7 +152,7 @@ impl AuthCtx {
     pub(crate) fn new(handle_refresh_tokens: bool, allow_insecure_oauth: bool) -> Self {
         Self {
             handle_refresh_tokens,
-            refresh_token_lock: Arc::new(AsyncMutex::new(Ok(()))),
+            refresh_token_lock: Default::default(),
             refresh_pause: Default::default(),
             refresh_pause_wanted: Default::default(),
             session_change_sender: broadcast::Sender::new(1),

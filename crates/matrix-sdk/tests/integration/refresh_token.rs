@@ -1,11 +1,12 @@
 use std::{
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use assert_matches::assert_matches;
+use futures_util::FutureExt;
 use matrix_sdk::{
-    HttpError, RefreshTokenError, SessionChange, SessionTokens,
+    Client, HttpError, RefreshTokenError, SessionChange, SessionTokens,
     authentication::{matrix::MatrixSession, oauth::OAuthError},
     config::RequestConfig,
     executor::spawn,
@@ -1000,15 +1001,18 @@ async fn test_refresh_token_paused() {
         .mount(&server)
         .await;
 
-    // The pause interrupts a refresh that is under way.
+    // The pause interrupts a refresh that is still under way after the limit.
     let mut whoami = spawn({
         let client = client.clone();
         async move { client.whoami().await }
     });
     tokio::time::sleep(Duration::from_millis(500)).await;
-    let pause = tokio::time::timeout(Duration::from_secs(1), auth.pause_token_refresh())
+    let limit = Duration::from_secs(1);
+    let start = Instant::now();
+    let pause = tokio::time::timeout(Duration::from_secs(5), auth.pause_token_refresh(limit))
         .await
-        .expect("the pause shouldn't wait for the server");
+        .expect("the pause should wait no longer than the limit");
+    assert!(start.elapsed() >= limit);
     assert_eq!(client.access_token().as_deref(), Some("1234"));
 
     // The request waits for the end of the pause, and then uses the tokens that
@@ -1022,6 +1026,7 @@ async fn test_refresh_token_paused() {
     whoami.await.unwrap().unwrap();
 
     // Without new tokens, the refresh starts again.
+    server.verify().await;
     server.reset().await;
     Mock::given(method("POST"))
         .and(path("/_matrix/client/v3/refresh"))
@@ -1039,11 +1044,153 @@ async fn test_refresh_token_paused() {
         async move { auth.refresh_access_token().await }
     });
     tokio::time::sleep(Duration::from_millis(200)).await;
-    let pause = auth.pause_token_refresh().await;
+    let pause = auth.pause_token_refresh(Duration::ZERO).await;
     assert_eq!(client.access_token().as_deref(), Some("9012"));
     drop(pause);
     refresh.await.unwrap().unwrap();
     assert_eq!(client.access_token().as_deref(), Some("5678"));
+
+    // A refresh that ends within the limit isn't interrupted.
+    server.verify().await;
+    server.reset().await;
+    Mock::given(method("POST"))
+        .and(path("/_matrix/client/v3/refresh"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "access_token": "3456", "refresh_token": "ijkl" }))
+                .set_delay(Duration::from_secs(1)),
+        )
+        .expect(1)
+        .named("slow `POST /refresh`")
+        .mount(&server)
+        .await;
+    let refresh = spawn({
+        let auth = auth.clone();
+        async move { auth.refresh_access_token().await }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let _pause = auth.pause_token_refresh(Duration::from_secs(20)).await;
+    assert_eq!(client.access_token().as_deref(), Some("3456"));
+    refresh.await.unwrap().unwrap();
+}
+
+/// How often the server got a request for a token refresh.
+async fn count_refreshes(server: &wiremock::MockServer) -> usize {
+    let requests = server.received_requests().await.unwrap();
+    requests.iter().filter(|request| request.url.path().ends_with("/refresh")).count()
+}
+
+#[async_test]
+async fn test_refresh_token_given_up() {
+    for is_shared in [false, true] {
+        let (builder, server) = test_client_builder_with_server().await;
+        let client = builder
+            .request_config(RequestConfig::new().disable_retry())
+            .server_versions([MatrixVersion::V1_3])
+            .handle_refresh_tokens()
+            .build()
+            .await
+            .unwrap();
+        let auth = client.matrix_auth();
+        auth.restore_session(session(), RoomLoadSettings::default()).await.unwrap();
+        if is_shared {
+            client
+                .set_session_callbacks(Box::new(|_| Err("unused".into())), Box::new(|_| Ok(())))
+                .unwrap();
+        }
+        Mock::given(method("POST"))
+            .and(path("/_matrix/client/v3/refresh"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(&*test_json::REFRESH_TOKEN)
+                    .set_delay(Duration::from_secs(1)),
+            )
+            .mount(&server)
+            .await;
+        let refresh = || {
+            let auth = auth.clone();
+            spawn(async move { auth.refresh_access_token().await })
+        };
+        let is_sent = async |wanted| {
+            while count_refreshes(&server).await < wanted {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+
+        // Nobody waits any more for a refresh that a pause interrupts: it
+        // doesn't start again.
+        let given_up = refresh();
+        is_sent(1).await;
+        given_up.abort();
+        drop(auth.pause_token_refresh(Duration::ZERO).await);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(count_refreshes(&server).await, 1);
+        assert_eq!(client.access_token().as_deref(), Some("1234"));
+
+        // Somebody else still waits for it, and takes over after the pause.
+        let given_up = refresh();
+        is_sent(2).await;
+        let mut waiting = refresh();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        given_up.abort();
+        let pause = auth.pause_token_refresh(Duration::ZERO).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let sent = count_refreshes(&server).await;
+        tokio::time::timeout(Duration::from_millis(500), &mut waiting).await.unwrap_err();
+        assert_eq!(count_refreshes(&server).await, sent);
+        assert_eq!(client.access_token().as_deref(), Some("1234"));
+        drop(pause);
+        waiting.await.unwrap().unwrap();
+        assert_eq!(count_refreshes(&server).await, sent + 1);
+        assert_eq!(client.access_token().as_deref(), Some("5678"));
+
+        // Without a pause, it only goes on if another process may refresh the
+        // tokens too.
+        client.set_session_tokens(session().tokens);
+        let sent = count_refreshes(&server).await;
+        let given_up = refresh();
+        is_sent(sent + 1).await;
+        given_up.abort();
+        let _pause = auth.pause_token_refresh(Duration::from_secs(20)).await;
+        let wanted = if is_shared { "5678" } else { "1234" };
+        assert_eq!(client.access_token().as_deref(), Some(wanted));
+    }
+}
+
+#[async_test]
+async fn test_refresh_token_asked_for_while_saving() {
+    let (builder, server) = test_client_builder_with_server().await;
+    let client = builder
+        .request_config(RequestConfig::new().disable_retry())
+        .server_versions([MatrixVersion::V1_3])
+        .handle_refresh_tokens()
+        .build()
+        .await
+        .unwrap();
+    let auth = client.matrix_auth();
+    auth.restore_session(session(), RoomLoadSettings::default()).await.unwrap();
+    Mock::given(method("POST"))
+        .and(path("/_matrix/client/v3/refresh"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&*test_json::REFRESH_TOKEN))
+        .mount(&server)
+        .await;
+
+    // The client has the new tokens already while it saves them, but the
+    // refresh hasn't ended.
+    let (sender, mut receiver) = mpsc::unbounded_channel();
+    let save = move |client: Client| {
+        assert_eq!(client.access_token().as_deref(), Some("5678"));
+        let auth = client.matrix_auth();
+        let mut second = Box::pin(async move { auth.refresh_access_token().await });
+        assert!((&mut second).now_or_never().is_none());
+        let _ = sender.send(second);
+        Ok(())
+    };
+    client.set_session_callbacks(Box::new(|_| Err("unused".into())), Box::new(save)).unwrap();
+
+    auth.refresh_access_token().await.unwrap();
+    receiver.recv().await.unwrap().await.unwrap();
+    assert_eq!(count_refreshes(&server).await, 1);
 }
 
 #[async_test]
