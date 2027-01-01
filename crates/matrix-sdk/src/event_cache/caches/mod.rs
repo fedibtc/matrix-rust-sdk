@@ -105,7 +105,6 @@ impl Caches {
         state: &states::StateLock,
         back_pagination_queue: Option<BackPaginationQueue>,
         on_batch_persisted: room::OnBatchPersisted,
-        on_backfill_persisted: room::OnBatchPersisted,
     ) -> Result<Self> {
         let Some(client) = weak_client.get() else {
             return Err(EventCacheError::ClientDropped);
@@ -152,7 +151,6 @@ impl Caches {
                         pagination_status.clone(),
                         back_pagination_queue,
                         on_batch_persisted.clone(),
-                        on_backfill_persisted,
                     )
                     .await?;
 

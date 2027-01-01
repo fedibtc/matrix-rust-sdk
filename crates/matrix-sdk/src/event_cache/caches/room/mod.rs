@@ -46,7 +46,7 @@ pub use self::{
 };
 use super::{
     super::{
-        EventsOrigin, Result,
+        EventHandlerCause, EventsOrigin, Result,
         states::{CacheStateLock, StateLockWriteGuard, selectors::RoomStateSelector},
     },
     TimelineVectorDiffs,
@@ -60,10 +60,10 @@ use crate::room::WeakRoom;
 /// A callback to fire when a batch of events has been persisted.
 #[cfg(target_family = "wasm")]
 pub(in super::super) type OnBatchPersisted =
-    Arc<dyn for<'a> Fn(Vec<&'a Event>) -> BoxFuture<'a, ()>>;
+    Arc<dyn for<'a> Fn(Vec<&'a Event>, EventHandlerCause) -> BoxFuture<'a, ()>>;
 #[cfg(not(target_family = "wasm"))]
 pub(in super::super) type OnBatchPersisted =
-    Arc<dyn for<'a> Fn(Vec<&'a Event>) -> BoxFuture<'a, ()> + Send + Sync>;
+    Arc<dyn for<'a> Fn(Vec<&'a Event>, EventHandlerCause) -> BoxFuture<'a, ()> + Send + Sync>;
 
 /// The outcome of [`RoomEventCache::rfind_map_event_until_gap_by`].
 #[derive(Debug)]

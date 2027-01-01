@@ -25,7 +25,7 @@ use tokio::sync::broadcast::Sender;
 use tracing::trace;
 
 use super::{
-    EventCacheError, Result,
+    EventCacheError, EventHandlerCause, Result,
     caches::{
         EventLocation,
         event_linked_chunk::EventLinkedChunk,
@@ -169,6 +169,7 @@ pub(super) async fn send_updates_to_store(
     linked_chunk_id: OwnedLinkedChunkId,
     linked_chunk_update_sender: &Sender<RoomEventCacheLinkedChunkUpdate>,
     on_batch_persisted: OnBatchPersisted,
+    cause: EventHandlerCause,
     mut updates: Vec<Update<Event, Gap>>,
 ) -> Result<()> {
     if updates.is_empty() {
@@ -239,7 +240,7 @@ pub(super) async fn send_updates_to_store(
         }
 
         if !events_to_notify.is_empty() {
-            on_batch_persisted(events_to_notify).await;
+            on_batch_persisted(events_to_notify, cause).await;
         }
 
         store.handle_linked_chunk_updates(cloned_linked_chunk_id.as_ref(), cloned_updates).await?;

@@ -43,7 +43,7 @@ use super::super::super::redecryptor::MaybeResolvedEvent;
 use super::{
     super::{
         super::{
-            EventCacheError, Result,
+            EventCacheError, EventHandlerCause, Result,
             deduplicator::{DeduplicationOutcome, filter_duplicate_events},
             persistence::{
                 find_event, find_event_with_relations, load_linked_chunk_metadata,
@@ -299,6 +299,7 @@ impl ThreadEventCacheState {
             linked_chunk_id,
             &self.linked_chunk_update_sender,
             self.on_batch_persisted.clone(),
+            EventHandlerCause::Received,
             updates,
         )
         .await
