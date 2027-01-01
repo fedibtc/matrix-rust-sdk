@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub(in super::super) mod backfill;
 pub mod pagination;
 mod sent_events;
 mod state;
@@ -35,7 +36,7 @@ use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 use tracing::{instrument, trace, warn};
 
-use self::pagination::{RoomBackfill, RoomPagination};
+use self::{backfill::RoomBackfill, pagination::RoomPagination};
 pub use self::{
     state::RoomEventCacheState,
     updates::{
@@ -213,16 +214,9 @@ impl RoomEventCache {
     }
 
     /// Like [`Self::pagination`], for [`super::super::EventCache::backfill_room`].
-    /// It loads nothing more once `token` is cancelled.
+    /// It stores nothing more once `token` is cancelled.
     pub(in super::super) fn backfill(&self, token: CancellationToken) -> RoomBackfill {
         RoomBackfill::new(self.inner.clone(), token)
-    }
-
-    /// Unload the events that backfills have loaded.
-    pub(in super::super) async fn unload_backfilled(&self) -> Result<()> {
-        let mut state = self.inner.state.write().await?;
-
-        if state.state.has_backfilled { state.unload_previous_chunks().await } else { Ok(()) }
     }
 
     /// Try to find a single event in this room, starting from the most recent

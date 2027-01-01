@@ -44,7 +44,6 @@ use std::{
     sync::{Arc, Weak},
 };
 
-use futures_util::future::Either;
 use matrix_sdk_base::{RoomState, locks::Mutex, task_monitor::TaskMonitor};
 use matrix_sdk_common::executor::{AbortOnDrop, JoinHandleExt as _, spawn};
 use ruma::{OwnedRoomId, RoomId};
@@ -52,7 +51,13 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::{debug, info, instrument, trace, warn};
 
-use super::{EventCacheInner, caches::pagination::BackPaginationOutcome};
+use super::{
+    EventCacheInner,
+    caches::{
+        pagination::BackPaginationOutcome,
+        room::backfill::{BackfillPage, RoomBackfill},
+    },
+};
 
 /// Number of events requested per background pagination batch.
 pub(crate) const BATCH_SIZE: u16 = 30;
@@ -77,7 +82,7 @@ pub(crate) enum Priority {
     High,
 }
 
-/// How many batches without any event in a row end a backfill.
+/// How many batches without any new event in a row end a backfill.
 const BACKFILL_MAX_EMPTY_BATCHES: usize = 5;
 
 /// When a single room's back-pagination run should stop: a predicate over each
@@ -276,8 +281,17 @@ impl BackPaginationQueue {
         Ok(BackPaginationHandle { guard, completion: Some(completion_rx) })
     }
 
+    /// Cancel all the requests at [`Priority::Backfill`].
+    pub(crate) fn cancel_backfills(&self) {
+        for ((_, priority), cancellation) in self.inner.cancellations.lock().iter() {
+            if *priority == Priority::Backfill {
+                cancellation.token.cancel();
+            }
+        }
+    }
+
     /// Cancel the room's request at [`Priority::Backfill`], if any.
-    pub(crate) fn cancel_backfill(&self, room_id: &RoomId) {
+    fn cancel_backfill(&self, room_id: &RoomId) {
         let key = (room_id.to_owned(), Priority::Backfill);
         if let Some(cancellation) = self.inner.cancellations.lock().get(&key) {
             cancellation.token.cancel();
@@ -558,6 +572,17 @@ async fn run_request(
     mut request: BackPaginationRequest,
     token: &CancellationToken,
 ) -> BackPaginationRunResult {
+    // Before the check below: whoever cancels all the backfills then knows that
+    // none is between the two.
+    let _running_backfill = if request.priority == Priority::Backfill {
+        let Some(inner) = event_cache.upgrade() else {
+            return BackPaginationRunResult { reason: BackPaginationStopReason::Cancelled };
+        };
+        Some(inner.running_backfills.clone().read_owned().await)
+    } else {
+        None
+    };
+
     // Cancelled while still queued, nothing to do.
     if token.is_cancelled() {
         return BackPaginationRunResult { reason: BackPaginationStopReason::Cancelled };
@@ -588,6 +613,11 @@ async fn run_request(
                 return BackPaginationRunResult { reason: BackPaginationStopReason::Failed };
             }
         };
+        if request.priority == Priority::Backfill {
+            // It loads nothing in memory, so it needs no subscription.
+            drop(inner);
+            return run_backfill(room.backfill(token.clone()), request).await;
+        }
         let subscriber = match room.subscribe().await {
             Ok((_events, subscriber)) => subscriber,
             Err(err) => {
@@ -595,34 +625,17 @@ async fn run_request(
                 return BackPaginationRunResult { reason: BackPaginationStopReason::Failed };
             }
         };
-        let pagination = if request.priority == Priority::Backfill {
-            Either::Left(room.backfill(token.clone()))
-        } else {
-            Either::Right(room.pagination())
-        };
-        (pagination, subscriber)
+        (room.pagination(), subscriber)
     };
 
     let mut batches = 0usize;
-    let mut empty_batches = 0usize;
 
     let reason = loop {
         if token.is_cancelled() {
             break BackPaginationStopReason::Cancelled;
         }
 
-        let outcome = match &pagination {
-            // A backfill must not go on with the next page once it is
-            // cancelled, also when the pagination restarts by itself: that page
-            // could be one that whoever cancelled it has to load.
-            Either::Left(backfill) => tokio::select! {
-                biased;
-                () = token.cancelled() => break BackPaginationStopReason::Cancelled,
-                outcome = backfill.run_backwards_once(request.batch_size) => outcome,
-            },
-            Either::Right(pagination) => pagination.run_backwards_once(request.batch_size).await,
-        };
-        let outcome = match outcome {
+        let outcome = match pagination.run_backwards_once(request.batch_size).await {
             Ok(outcome) => outcome,
             Err(err) => {
                 warn!("back-pagination failed: {err}");
@@ -641,15 +654,7 @@ async fn run_request(
         }
 
         if outcome.events.is_empty() {
-            // The server may send a page without events before the start of the
-            // room, or only events that we already have.
-            empty_batches += 1;
-            if request.priority != Priority::Backfill || empty_batches >= BACKFILL_MAX_EMPTY_BATCHES
-            {
-                break BackPaginationStopReason::NoDataAvailable;
-            }
-        } else {
-            empty_batches = 0;
+            break BackPaginationStopReason::NoDataAvailable;
         }
 
         batches += 1;
@@ -661,6 +666,46 @@ async fn run_request(
     };
 
     debug!(?reason, "back-pagination run finished");
+
+    BackPaginationRunResult { reason }
+}
+
+/// Run a request at [`Priority::Backfill`].
+async fn run_backfill(
+    mut backfill: RoomBackfill,
+    mut request: BackPaginationRequest,
+) -> BackPaginationRunResult {
+    let mut empty_batches = 0usize;
+
+    let reason = loop {
+        let outcome = match backfill.next_page(request.batch_size).await {
+            Ok(BackfillPage::Events(outcome)) => outcome,
+            Ok(BackfillPage::Empty) => {
+                empty_batches += 1;
+                if empty_batches >= BACKFILL_MAX_EMPTY_BATCHES {
+                    break BackPaginationStopReason::NoDataAvailable;
+                }
+                continue;
+            }
+            Ok(BackfillPage::NoNewestEvent) => break BackPaginationStopReason::NoDataAvailable,
+            Ok(BackfillPage::Cancelled) => break BackPaginationStopReason::Cancelled,
+            Err(err) => {
+                warn!("backfill failed: {err}");
+                break BackPaginationStopReason::Failed;
+            }
+        };
+        empty_batches = 0;
+
+        if (request.stop)(&outcome).is_break() {
+            break BackPaginationStopReason::StopConditionMet;
+        }
+
+        if outcome.reached_start {
+            break BackPaginationStopReason::ReachedTimelineStart;
+        }
+    };
+
+    debug!(?reason, "backfill finished");
 
     BackPaginationRunResult { reason }
 }

@@ -12,16 +12,23 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::iter::empty;
+use std::{
+    collections::{HashMap, HashSet},
+    iter::empty,
+    sync::Arc,
+};
 
 use eyeball::SharedObservable;
 use eyeball_im::VectorDiff;
 use matrix_sdk_base::{
     RoomInfoNotableUpdateReasons, apply_redaction,
-    event_cache::{Event, Gap, store::EventCacheStoreLockGuard},
+    event_cache::{
+        Event, Gap,
+        store::{DEFAULT_CHUNK_CAPACITY, EventCacheStoreLockGuard},
+    },
     linked_chunk::{
-        ChunkContent, ChunkIdentifierGenerator, LinkedChunkId, OwnedLinkedChunkId, Position,
-        Update, lazy_loader,
+        ChunkContent, ChunkIdentifier, ChunkIdentifierGenerator, ChunkMetadata, LinkedChunkId,
+        OwnedLinkedChunkId, Position, Update, lazy_loader,
     },
     serde_helpers::extract_redaction_target,
     sync::Timeline,
@@ -43,7 +50,7 @@ use super::super::super::redecryptor::MaybeResolvedEvent;
 use super::{
     super::{
         super::{
-            EventCacheError, EventsOrigin,
+            EventCacheError,
             back_pagination_queue::BackPaginationQueue,
             deduplicator::{DeduplicationOutcome, filter_duplicate_events},
             persistence::{
@@ -52,7 +59,7 @@ use super::{
             },
             states::{ReloadPreprocessing, StateLockReadGuard, StateLockWriteGuard},
         },
-        EventLocation, TimelineVectorDiffs,
+        EventLocation,
         event_linked_chunk::EventLinkedChunk,
         pagination::SharedPaginationStatus,
         read_receipts::{
@@ -60,8 +67,7 @@ use super::{
         },
         subscriber::SubscribersHandle,
     },
-    OnBatchPersisted, RFindMapOutcome, RoomEventCacheLinkedChunkUpdate, RoomEventCacheUpdate,
-    RoomEventCacheUpdateSender,
+    OnBatchPersisted, RFindMapOutcome, RoomEventCacheLinkedChunkUpdate, RoomEventCacheUpdateSender,
     sent_events::SentEvents,
     sort_positions_descending,
 };
@@ -134,8 +140,9 @@ pub struct RoomEventCacheState {
     /// see [`super::super::super::EventCache::backfill_room`].
     pub(super) is_backfilling: bool,
 
-    /// Whether a backfill may have loaded some of the events in memory.
-    pub(super) has_backfilled: bool,
+    /// Changes when a redaction arrives, and when another process may have
+    /// stored one. What was asked from the server before is outdated then.
+    pub(super) num_redactions: usize,
 }
 
 impl RoomEventCacheState {
@@ -236,7 +243,7 @@ impl RoomEventCacheState {
             on_batch_persisted,
             on_backfill_persisted,
             is_backfilling: false,
-            has_backfilled: false,
+            num_redactions: 0,
         })
     }
 
@@ -408,6 +415,7 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
     ) -> Result<Vec<VectorDiff<Event>>, EventCacheError> {
         // The stored events may not be the ones we knew.
         self.state.has_paginated_to_start = false;
+        self.state.num_redactions += 1;
 
         match preprocessing {
             ReloadPreprocessing::ForgetAll => {
@@ -452,8 +460,6 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
     /// Otherwise, returns `None`.
     #[instrument(skip(self))]
     async fn shrink_to_last_reloaded_chunk(&mut self) -> Result<(), EventCacheError> {
-        self.state.has_backfilled = false;
-
         // Attempt to load the last chunk.
         let linked_chunk_id = LinkedChunkId::Room(&self.state.room_id);
 
@@ -555,26 +561,6 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         }
     }
 
-    /// Unload all the chunks except for the last one, even if there are
-    /// subscribers, which get the corresponding update. This cancels an ongoing
-    /// pagination.
-    pub async fn unload_previous_chunks(&mut self) -> Result<(), EventCacheError> {
-        self.shrink_to_last_reloaded_chunk().await?;
-
-        let diffs = self.state.room_linked_chunk.updates_as_vector_diffs();
-        if !diffs.is_empty() {
-            self.state.update_sender.send(
-                RoomEventCacheUpdate::UpdateTimelineEvents(TimelineVectorDiffs {
-                    diffs,
-                    origin: EventsOrigin::Cache,
-                }),
-                None,
-            );
-        }
-
-        Ok(())
-    }
-
     /// Remove events by their position, in `EventLinkedChunk` and in
     /// `EventCacheStore`.
     ///
@@ -635,6 +621,96 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
     ) -> Result<(), EventCacheError> {
         self.state.room_linked_chunk.order_tracker.map_updates(&updates);
         self.send_updates_to_store(updates).await
+    }
+
+    /// Replace a gap by older events, and by another gap before them, in the
+    /// store only.
+    ///
+    /// None of the new chunks is loaded, so observers don't see a change.
+    ///
+    /// ## Arguments
+    ///
+    /// - `gap_identifier`: the gap to replace.
+    /// - `next`: the chunk that comes after the gap.
+    /// - `chunks`: all the chunks in the store, in their order.
+    /// - `duplicates`: the stored events before the gap that are in `events`
+    ///   too. They are removed, as are the chunks that this empties, and the
+    ///   gaps after the first of them: the events of these gaps are in `events`.
+    /// - `new_gap`: the gap to insert before `events`, if any.
+    /// - `events`: the new events, from the oldest to the most recent one.
+    pub(super) async fn replace_gap_in_store(
+        &mut self,
+        gap_identifier: ChunkIdentifier,
+        next: ChunkIdentifier,
+        chunks: &[ChunkMetadata],
+        duplicates: Vec<(OwnedEventId, Position)>,
+        new_gap: Option<Gap>,
+        events: &[Event],
+    ) -> Result<(), EventCacheError> {
+        let (duplicate_ids, mut positions): (HashSet<_>, Vec<_>) = duplicates.into_iter().unzip();
+        sort_positions_descending(&mut positions);
+
+        let mut updates = Vec::new();
+        let mut num_removed = HashMap::<_, usize>::new();
+        for position in positions {
+            *num_removed.entry(position.chunk_identifier()).or_default() += 1;
+            updates.push(Update::RemoveItem { at: position });
+        }
+
+        let older_chunks = chunks.iter().take_while(|chunk| chunk.identifier != gap_identifier);
+        let mut previous = None;
+        let mut has_duplicates = false;
+        for chunk in older_chunks {
+            let num_removed = num_removed.get(&chunk.identifier).copied().unwrap_or_default();
+            has_duplicates |= num_removed > 0;
+
+            if has_duplicates && num_removed == chunk.num_items {
+                updates.push(Update::RemoveChunk(chunk.identifier));
+            } else {
+                previous = Some(chunk.identifier);
+            }
+        }
+
+        if let Some(gap) = new_gap {
+            let new = self.state.room_linked_chunk.reserve_chunk_identifier();
+            updates.push(Update::NewGapChunk { previous, new, next: Some(gap_identifier), gap });
+            previous = Some(new);
+        }
+
+        for items in events.chunks(DEFAULT_CHUNK_CAPACITY) {
+            let new = self.state.room_linked_chunk.reserve_chunk_identifier();
+            updates.push(Update::NewItemsChunk { previous, new, next: Some(gap_identifier) });
+            updates.push(Update::PushItems { at: Position::new(new, 0), items: items.to_vec() });
+            previous = Some(new);
+        }
+
+        updates.push(Update::RemoveChunk(gap_identifier));
+
+        // The handlers have got the duplicates before, be it as new events or
+        // as backfilled ones.
+        let on_backfill_persisted = self.state.on_backfill_persisted.clone();
+        let on_persisted: OnBatchPersisted = Arc::new(move |mut events| {
+            events.retain(|event| event.event_id().is_none_or(|id| !duplicate_ids.contains(id)));
+            on_backfill_persisted(events)
+        });
+
+        // The store comes first: if it fails, what is in memory still matches.
+        send_updates_to_store(
+            &self.store,
+            OwnedLinkedChunkId::Room(self.state.room_id.clone()),
+            &self.state.linked_chunk_update_sender,
+            on_persisted,
+            updates.clone(),
+        )
+        .await?;
+
+        let linked_chunk = &mut self.state.room_linked_chunk;
+        linked_chunk.order_tracker.map_updates(&updates);
+        linked_chunk
+            .forget_replaced_gap(gap_identifier, next, previous)
+            .expect("only gaps come before a gap in memory, and `next` comes after it");
+
+        Ok(())
     }
 
     async fn send_updates_to_store(
@@ -865,6 +941,22 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
     where
         I: Iterator<Item = &'i Event>,
     {
+        self.apply_redactions_and_save_bundled_events(events).await?;
+
+        self.update_read_receipts(receipt_event).await?;
+
+        Ok(())
+    }
+
+    /// The part of [`Self::post_process_upserted_events`] that is also needed
+    /// for events that are only in the store.
+    pub(super) async fn apply_redactions_and_save_bundled_events<'i, I>(
+        &mut self,
+        events: I,
+    ) -> Result<(), EventCacheError>
+    where
+        I: Iterator<Item = &'i Event>,
+    {
         #[cfg(feature = "e2e-encryption")]
         let room: Option<crate::Room> = self.state.weak_room.get();
 
@@ -882,8 +974,6 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
                 self.save_events([bundled_thread]).await?;
             }
         }
-
-        self.update_read_receipts(receipt_event).await?;
 
         Ok(())
     }
@@ -928,9 +1018,7 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
             &self.state.room_linked_chunk,
             &event_filter,
             &mut read_receipts,
-            // A backfill goes past the unread events on purpose. Each of its
-            // pages would else ask for a pagination to look for them.
-            self.state.back_pagination_queue.as_ref().filter(|_| !self.state.is_backfilling),
+            self.state.back_pagination_queue.as_ref(),
         )
         .await;
 
@@ -993,6 +1081,8 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
             trace!("missing target event id from the redaction event");
             return Ok(());
         };
+
+        self.state.num_redactions += 1;
 
         // Replace the redacted event by a redacted form, if we knew about it.
         let Some((location, mut target_event)) = self.find_event(&target_event_id).await? else {

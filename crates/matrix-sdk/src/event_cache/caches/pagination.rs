@@ -118,7 +118,6 @@ where
         let status_observable = self.cache.status();
 
         let mut status_guard = status_observable.write();
-        let mut replaced = None;
 
         match &*status_guard {
             SharedPaginationStatus::Idle { hit_timeline_start } => {
@@ -136,14 +135,6 @@ where
                 }
             }
 
-            SharedPaginationStatus::Paginating { shared_task: shared }
-                if shared.is_backfill && !self.cache.is_backfill() =>
-            {
-                // Take over from the backfill: the events must go to the
-                // handlers of those that are paginated.
-                replaced = Some(shared.clone());
-            }
-
             SharedPaginationStatus::Paginating { shared_task: shared } => {
                 // There was already a back-pagination request in progress; wait
                 // for it to finish and return its result.
@@ -157,11 +148,7 @@ where
 
         let end_status_guard = SetStatusOnDrop {
             id: id.clone(),
-            prev_status: if replaced.is_some() {
-                SharedPaginationStatus::Idle { hit_timeline_start: false }
-            } else {
-                status_guard.clone()
-            },
+            prev_status: status_guard.clone(),
             pagination_status: status_observable.clone(),
         };
 
@@ -203,8 +190,6 @@ where
                 shared_task: SharedPaginationTask {
                     id,
                     fut: shared_task.clone(),
-                    is_backfill: self.cache.is_backfill(),
-                    _replaced: replaced.map(Box::new),
                     _join_handle: Arc::new(AbortOnDrop::new(join_handle)),
                 },
             },
@@ -361,14 +346,6 @@ pub(in super::super) struct SharedPaginationTask {
     /// that multiple callers can await it.
     fut: Shared<Pin<Box<dyn SharedPaginationFuture>>>,
 
-    /// Whether this is a backfill, which any other pagination replaces.
-    is_backfill: bool,
-
-    /// The backfill that this pagination has replaced. Dropping it aborts it,
-    /// and it may be saving a page. Once this pagination is over, it isn't:
-    /// both do that under the lock on the state.
-    _replaced: Option<Box<SharedPaginationTask>>,
-
     /// The owned task that started the above future.
     _join_handle: Arc<AbortOnDrop<()>>,
 }
@@ -388,12 +365,6 @@ pub(in super::super) enum SharedPaginationStatus {
 
 pub(in super::super) trait PaginatedCache {
     fn status(&self) -> &SharedObservable<SharedPaginationStatus>;
-
-    /// Whether this paginates for a backfill, which any other pagination
-    /// replaces.
-    fn is_backfill(&self) -> bool {
-        false
-    }
 
     /// Load the previous chunk from the store, if any, and send the
     /// corresponding update to the observers.

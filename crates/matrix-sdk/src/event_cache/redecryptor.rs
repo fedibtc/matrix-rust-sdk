@@ -2604,4 +2604,82 @@ mod tests {
             Some(TimelineEventKind::Decrypted { .. })
         );
     }
+
+    /// The key of a stored event arrives while the server sends a page that has
+    /// this event and a new one.
+    #[async_test]
+    async fn test_a_key_that_arrives_during_a_backfill_reaches_the_handlers() {
+        use std::ops::ControlFlow;
+
+        use crate::event_cache::BackfillEnd;
+
+        let room_id = room_id!("!test:localhost");
+        let event_id = event_id!("$late_key");
+        let (alice, bob, server) = set_up_clients_with(room_id, true, |builder| {
+            builder.with_enable_automatic_back_pagination(true)
+        })
+        .await;
+        let event_cache = bob.event_cache().unwrap();
+        let (sender, mut decrypted) = tokio::sync::mpsc::unbounded_channel();
+        event_cache.add_event_handler(move |_, event| {
+            if event.event_id() == Some(event_id!("$late_key")) && !event.kind.is_utd() {
+                sender.send(()).unwrap();
+            }
+            Box::pin(async {})
+        });
+
+        let content = RoomMessageEventContent::text_plain("The key comes later");
+        let (event, room_key) = send_encrypted(&server, &alice, room_id, event_id, content).await;
+        let builder = JoinedRoomBuilder::new(room_id).add_timeline_event(event.clone());
+        sync_room(&server, &bob, builder).await;
+        let (room_event_cache, _drop_handles) = event_cache.room(room_id).await.unwrap();
+        // The user's own message, so that no sync looks for unread ones
+        let factory = EventFactory::new().room(room_id).sender(bob.user_id().unwrap());
+        let builder = JoinedRoomBuilder::new(room_id)
+            .set_timeline_limited()
+            .set_timeline_prev_batch("gap")
+            .add_timeline_event(factory.text_msg("mine").event_id(event_id!("$mine")));
+        sync_room(&server, &bob, builder).await;
+        let stored = room_event_cache.find_event(event_id).await.unwrap().unwrap();
+        assert!(stored.kind.is_utd());
+
+        let mut event: serde_json::Value = event.deserialize_as().unwrap();
+        event["room_id"] = json!(room_id);
+        let other = factory.text_msg("other").event_id(event_id!("$other")).into_raw_timeline();
+        let (sender, is_asked) = tokio::sync::oneshot::channel();
+        let sender = std::sync::Mutex::new(Some(sender));
+        let response = ResponseTemplate::new(200)
+            .set_delay(Duration::from_millis(600))
+            .set_body_json(json!({ "start": "gap", "chunk": [other, event] }));
+        server
+            .mock_room_messages()
+            .expect_any_access_token()
+            .match_from("gap")
+            .respond_with(move |_: &Request| {
+                if let Some(sender) = sender.lock().unwrap().take() {
+                    sender.send(()).unwrap();
+                }
+                response.clone()
+            })
+            .mount()
+            .await;
+        let cache = event_cache.clone();
+        let backfill =
+            spawn(async move { cache.backfill_room(room_id, |_| ControlFlow::Continue(())).await });
+        timeout(is_asked, Duration::from_secs(5)).await.unwrap().unwrap();
+
+        // The redecryptor can't get at the room before the backfill is done.
+        let blocked = event_cache.inner.by_room.write().await;
+        let new_keys = [room_key];
+        let (_, end) = tokio::join!(sync_room_keys(&server, &bob, &new_keys), async move {
+            let end = backfill.await.unwrap();
+            drop(blocked);
+            end
+        });
+        assert_eq!(end, BackfillEnd::ReachedStart);
+
+        timeout(decrypted.recv(), Duration::from_secs(5)).await.unwrap().unwrap();
+        let stored = room_event_cache.find_event(event_id).await.unwrap().unwrap();
+        assert_matches!(stored.kind, TimelineEventKind::Decrypted { .. });
+    }
 }

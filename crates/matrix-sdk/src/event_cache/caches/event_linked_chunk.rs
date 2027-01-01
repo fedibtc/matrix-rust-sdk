@@ -595,6 +595,48 @@ impl EventLinkedChunk {
             lazy_loader::insert_new_first_chunk(&mut this.chunks, raw_new_first_chunk)
         })
     }
+
+    /// Reserve an identifier for a chunk that is going to be added to the store
+    /// only.
+    pub fn reserve_chunk_identifier(&self) -> ChunkIdentifier {
+        self.chunks.reserve_chunk_identifier()
+    }
+
+    /// Reflect that the gap `gap_identifier`, which comes right before the
+    /// chunk `next`, has been replaced in the store.
+    ///
+    /// `previous` is the chunk that now comes before `next`. The gap is
+    /// unloaded if it is loaded, as is what comes before it, which can only be
+    /// other gaps: older events are never loaded before a gap is filled. None
+    /// of the new chunks is loaded, so observers don't see a change. The
+    /// ordering tracker isn't updated.
+    #[instrument(err, skip(self), fields(sentry = true))]
+    pub fn forget_replaced_gap(
+        &mut self,
+        gap_identifier: ChunkIdentifier,
+        next: ChunkIdentifier,
+        previous: Option<ChunkIdentifier>,
+    ) -> Result<(), Error> {
+        if self.chunks().any(|chunk| chunk.identifier() == gap_identifier) {
+            self.inhibit_updates_to_ordering_tracker(|this| {
+                while this.first_chunk().identifier() != next {
+                    let first = this.first_chunk().identifier();
+                    this.chunks.remove_empty_chunk_at(first)?;
+                }
+
+                // The store has these changes already, or keeps the chunks.
+                let _ = this.store_updates().take();
+
+                Ok(())
+            })?;
+        }
+
+        if self.first_chunk().identifier() == next {
+            self.chunks.set_lazy_previous(previous);
+        }
+
+        Ok(())
+    }
 }
 
 /// Create a debug string for a [`ChunkContent`] for an event/gap pair.

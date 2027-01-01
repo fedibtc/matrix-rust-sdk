@@ -263,10 +263,10 @@ The commit that adds this entry
 
 ### Load a room's older events in the background
 
-The commit that adds this entry
+`7ff398ff7`, and the commit that adds this line
 
 - **Why:** Fedi's search in all chats needs the messages of the last months in the event cache. Fedi's payment code is a callback for stored events (the patch above) and acts on each message it gets, so messages that are only loaded for the search must not reach it.
-- **Change:** adds `EventCache::backfill_room`, which loads older events until a condition is met, and `EventCache::stop_backfill`, which also unloads them from memory. The callbacks of `add_backfill_event_handler` get these events, and those of `add_event_handler` don't, except for events that are decrypted later. Any other pagination of the room takes over from a backfill, also in the middle of a page, so that its events reach the usual callbacks. The back-pagination queue gets a priority for it, below the others.
+- **Change:** adds `EventCache::backfill_room`, which loads older events until a condition is met, and `EventCache::stop_backfills`, which waits until none of them uses the store any more. It only writes to the store: a room that is open, as all one-to-one chats are in Fedi, gets no update, and finds the events when it is scrolled up. Only `subscribe_to_room_generic_updates` tells of them. For that, `LinkedChunk` learns that a chunk was added before the ones it has loaded. The callbacks of `add_backfill_event_handler` get these events, and those of `add_event_handler` don't, except for events that are decrypted later. The back-pagination queue gets a priority for it, below the others, which interrupt it.
 - **Drop when:** upstream can load older events in the background and tells them apart from new ones in a callback, or Fedi's search no longer needs them.
 
 ### Latest event in stored chunks
