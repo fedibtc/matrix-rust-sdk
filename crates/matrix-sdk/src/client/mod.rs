@@ -3876,6 +3876,9 @@ impl Client {
     ///
     /// This is another mechanism to get synchronous updates to session tokens,
     /// while [`Self::subscribe_to_session_changes`] provides an async update.
+    ///
+    /// It is for a session that several processes use. So a token refresh goes
+    /// on after it, even if the request that needed it is dropped.
     pub fn set_session_callbacks(
         &self,
         reload_session_callback: Box<ReloadSessionCallback>,

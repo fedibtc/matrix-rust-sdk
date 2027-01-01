@@ -16,10 +16,10 @@
 
 //! Types to interact with the native Matrix authentication API.
 
-use std::{borrow::Cow, fmt, future::Future};
+use std::{borrow::Cow, fmt, future::Future, pin::pin, time::Duration};
 
-use futures_util::future::join;
 use matrix_sdk_base::{SessionMeta, store::RoomLoadSettings};
+use matrix_sdk_common::{executor::spawn, timeout::timeout};
 use ruma::{
     api::{
         OutgoingRequestExt,
@@ -37,7 +37,7 @@ use ruma::{
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::OwnedRwLockWriteGuard;
+use tokio::sync::{OwnedMutexGuard, OwnedRwLockWriteGuard};
 use tracing::{debug, error, info, instrument};
 
 use crate::{
@@ -62,6 +62,10 @@ use super::SessionTokens;
 pub struct TokenRefreshPause {
     _guard: OwnedRwLockWriteGuard<()>,
 }
+
+/// Held during a refresh, with its result for those who wait for it. `None`
+/// until it has ended.
+type RefreshGuard = OwnedMutexGuard<Option<Result<(), RefreshTokenError>>>;
 
 /// A high-level API to interact with the native Matrix authentication API.
 ///
@@ -590,84 +594,113 @@ impl MatrixAuth {
     /// [restore the session]: Client::restore_session
     /// [`ClientBuilder::handle_refresh_tokens()`]: crate::ClientBuilder::handle_refresh_tokens
     pub async fn refresh_access_token(&self) -> Result<(), RefreshTokenError> {
-        macro_rules! fail {
-            ($lock:expr, $err:expr) => {
-                let error = $err;
-                *$lock = Err(error.clone());
-                return Err(error);
-            };
-        }
-
-        let refresh_token_lock = &self.client.auth_ctx().refresh_token_lock;
-        let Ok(mut guard) = refresh_token_lock.try_lock() else {
-            // Somebody else is also doing a token refresh; wait for it to
-            // finish first.
-            return refresh_token_lock.lock().await.clone();
-        };
-
-        let access_token = self.client.access_token();
         let auth_ctx = self.client.auth_ctx();
-        let (_not_paused, result) = loop {
-            // Before the lock, so as to miss no notification.
-            let pause_wanted = auth_ctx.refresh_pause_wanted.notified();
-            let not_paused = auth_ctx.refresh_pause.read().await;
-            if self.client.access_token() != access_token {
-                // The new tokens came during a pause.
-                *guard = Ok(());
-                return Ok(());
-            }
-            tokio::select! {
-                biased;
-                result = self.refresh_or_reauthenticate() => break (not_paused, result),
-                () = pause_wanted => {}
+        let access_token = self.client.access_token();
+
+        let refresh_token_lock = &auth_ctx.refresh_token_lock;
+        let mut guard = match refresh_token_lock.clone().try_lock_owned() {
+            Ok(guard) => guard,
+            Err(_) => {
+                // Somebody else is also doing a token refresh; wait for it to
+                // finish first. If it was given up, it's our turn.
+                let guard = refresh_token_lock.clone().lock_owned().await;
+                if let Some(result) = &*guard {
+                    return result.clone();
+                }
+                guard
             }
         };
+        *guard = None;
 
-        match result {
-            Ok(session_tokens) => {
-                *guard = Ok(());
+        loop {
+            // Only here, so that a refresh which was interrupted starts again
+            // only if somebody still waits for it.
+            drop(auth_ctx.refresh_pause.read().await);
 
-                self.client.auth_ctx().set_session_tokens(session_tokens);
-
-                if let Some(save_session_callback) =
-                    self.client.inner.auth_ctx.save_session_callback.get()
-                    && let Err(err) = save_session_callback(self.client.clone())
-                {
-                    error!("when saving session after refresh: {err}");
-                }
-
-                _ = self
-                    .client
-                    .inner
-                    .auth_ctx
-                    .session_change_sender
-                    .send(SessionChange::TokensRefreshed);
-
-                Ok(())
-            }
-            Err(error) => {
-                fail!(guard, error);
+            let this = self.clone();
+            let access_token = access_token.clone();
+            let refresh = async move { this.refresh_until_paused(guard, access_token).await };
+            // If another process uses the session too, only a pause interrupts
+            // the request, not the end of whoever asked for it: the server may
+            // handle it anyway.
+            let result = if auth_ctx.reload_session_callback.get().is_some() {
+                spawn(refresh).await.expect("joining")
+            } else {
+                refresh.await
+            };
+            match result {
+                Ok(result) => return result,
+                Err(interrupted) => guard = interrupted,
             }
         }
     }
 
+    /// Gives the guard back if a pause starts first.
+    async fn refresh_until_paused(
+        &self,
+        mut guard: RefreshGuard,
+        access_token: Option<String>,
+    ) -> Result<Result<(), RefreshTokenError>, RefreshGuard> {
+        let auth_ctx = self.client.auth_ctx();
+        // Before the lock, so as to miss no notification.
+        let pause_wanted = auth_ctx.refresh_pause_wanted.notified();
+        let Ok(_not_paused) = auth_ctx.refresh_pause.try_read() else {
+            return Err(guard);
+        };
+        if self.client.access_token() != access_token {
+            // The new tokens came while we waited.
+            *guard = Some(Ok(()));
+            return Ok(Ok(()));
+        }
+
+        let result = tokio::select! {
+            biased;
+            result = self.refresh_or_reauthenticate() => result,
+            () = pause_wanted => return Err(guard),
+        };
+        let result = result.map(|session_tokens| {
+            auth_ctx.set_session_tokens(session_tokens);
+
+            if let Some(save_session_callback) = auth_ctx.save_session_callback.get()
+                && let Err(err) = save_session_callback(self.client.clone())
+            {
+                error!("when saving session after refresh: {err}");
+            }
+
+            _ = auth_ctx.session_change_sender.send(SessionChange::TokensRefreshed);
+        });
+        *guard = Some(result.clone());
+        Ok(result)
+    }
+
     /// Start no token refresh until the returned guard is dropped. One that is
-    /// under way is interrupted, and starts again afterwards: the server can
-    /// take long to answer, and the current tokens stay valid until new ones
-    /// are used.
+    /// under way has `limit` to finish. Then it is interrupted, as the server
+    /// can take long to answer, and starts again after the pause.
+    ///
+    /// A refresh also ends with the request that needed it, such as one of a
+    /// sync that stops. Not if [`Client::set_session_callbacks()`] was called:
+    /// then it goes on by itself, and only a pause interrupts it.
+    ///
+    /// Too short a limit can end the session: the server may still handle the
+    /// interrupted refresh. If another process has refreshed the tokens by then
+    /// but hasn't used the new ones yet, they become invalid.
     ///
     /// This is for handing the session over to another process, which may
     /// refresh the tokens itself. Give this client the newest ones with
     /// [`Client::set_session_tokens()`] before dropping the guard: a refresh
     /// that was held back then uses them instead of asking for others.
-    pub async fn pause_token_refresh(&self) -> TokenRefreshPause {
+    pub async fn pause_token_refresh(&self, limit: Duration) -> TokenRefreshPause {
         let auth_ctx = self.client.auth_ctx();
-        // `join` polls the lock first, so that an interrupted refresh queues
-        // for it behind us.
-        let (guard, ()) = join(auth_ctx.refresh_pause.clone().write_owned(), async {
-            auth_ctx.refresh_pause_wanted.notify_waiters();
-        })
-        .await;
+        let mut pause = pin!(auth_ctx.refresh_pause.clone().write_owned());
+        let guard = match timeout(&mut pause, limit).await {
+            Ok(guard) => guard,
+            Err(_) => {
+                // We are in the queue for the lock already, so an interrupted
+                // refresh gets it behind us.
+                auth_ctx.refresh_pause_wanted.notify_waiters();
+                pause.await
+            }
+        };
         TokenRefreshPause { _guard: guard }
     }
 
