@@ -63,6 +63,7 @@ use crate::{
 };
 
 pub(crate) mod back_pagination_queue;
+mod backfill;
 mod caches;
 mod deduplicator;
 mod persistence;
@@ -78,6 +79,7 @@ pub use redecryptor::{DecryptionRetryRequest, RedecryptorReport};
 pub(crate) use self::caches::{FEDI_SILENT_REL_TYPES, room::RFindMapOutcome};
 pub use self::{
     back_pagination_queue::BackPaginationQueue,
+    backfill::BackfillEnd,
     caches::{
         TimelineVectorDiffs,
         event_focused::{EventFocusThreadMode, EventFocusedCache, EventFocusedCacheKey},
@@ -93,7 +95,11 @@ pub use self::{
     search_backfill::SearchBackfillStrategy,
 };
 use self::{
-    caches::{Caches, room::RoomEventCacheLinkedChunkUpdate, subscriber::AutoShrinkMessage},
+    caches::{
+        Caches,
+        room::{OnBatchPersisted, RoomEventCacheLinkedChunkUpdate},
+        subscriber::AutoShrinkMessage,
+    },
     states::StateLock,
 };
 
@@ -375,6 +381,7 @@ impl EventCache {
             back_pagination_queue: OnceLock::new(),
             thread_subscriber_sender,
             event_handlers: Default::default(),
+            backfill_event_handlers: Default::default(),
         });
 
         let drop_handles = Arc::new(EventCacheDropHandles::new(
@@ -435,6 +442,10 @@ impl EventCache {
     ///
     /// The handler is allowed to be called multiple times for same event, but
     /// we try to avoid calling it multiple times when we can.
+    ///
+    /// It isn't called for the events that [`EventCache::backfill_room`] loads,
+    /// see [`EventCache::add_backfill_event_handler`]. It is called for those
+    /// that couldn't be decrypted then, once they are.
     pub fn add_event_handler<F>(&self, handler: F)
     where
         F: for<'a> Fn(&'a RoomId, &'a TimelineEvent) -> BoxFuture<'a, ()>
@@ -710,6 +721,34 @@ struct EventCacheInner {
     /// The list of event handlers that will be called when a decrypted event is
     /// persisted.
     event_handlers: Arc<EventHandlersRwLock<Vec<EventHandler>>>,
+
+    /// Like `event_handlers`, for the events that a backfill persists.
+    backfill_event_handlers: Arc<EventHandlersRwLock<Vec<EventHandler>>>,
+}
+
+/// The callback of a room's caches that calls `event_handlers`.
+fn call_event_handlers(
+    event_handlers: &Arc<EventHandlersRwLock<Vec<EventHandler>>>,
+    room_id: &RoomId,
+) -> OnBatchPersisted {
+    let event_handlers = event_handlers.clone();
+    let room_id = room_id.to_owned();
+    Arc::new(move |events| {
+        let event_handlers = event_handlers.clone();
+        let room_id = room_id.clone();
+        Box::pin(async move {
+            if events.is_empty() {
+                return;
+            }
+
+            let handlers = event_handlers.read().clone();
+            for event in events {
+                for handler in &handlers {
+                    handler(&room_id, event).await;
+                }
+            }
+        })
+    })
 }
 
 impl EventCacheInner {
@@ -880,26 +919,8 @@ impl EventCacheInner {
                     self.auto_shrink_sender.clone(),
                     &self.state,
                     self.back_pagination_queue.get().cloned(),
-                    {
-                        let event_handlers = self.event_handlers.clone();
-                        let room_id = room_id.to_owned();
-                        Arc::new(move |events| {
-                            let event_handlers = event_handlers.clone();
-                            let room_id = room_id.clone();
-                            Box::pin(async move {
-                                if events.is_empty() {
-                                    return;
-                                }
-
-                                let handlers = event_handlers.read().clone();
-                                for event in events {
-                                    for handler in &handlers {
-                                        handler(&room_id, event).await;
-                                    }
-                                }
-                            })
-                        })
-                    },
+                    call_event_handlers(&self.event_handlers, room_id),
+                    call_event_handlers(&self.backfill_event_handlers, room_id),
                 )
                 .await?;
 

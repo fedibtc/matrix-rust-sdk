@@ -44,9 +44,10 @@ use std::{
     sync::{Arc, Weak},
 };
 
+use futures_util::future::Either;
 use matrix_sdk_base::{RoomState, locks::Mutex, task_monitor::TaskMonitor};
 use matrix_sdk_common::executor::{AbortOnDrop, JoinHandleExt as _, spawn};
-use ruma::OwnedRoomId;
+use ruma::{OwnedRoomId, RoomId};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::{debug, info, instrument, trace, warn};
@@ -61,7 +62,12 @@ pub(crate) const BATCH_SIZE: u16 = 30;
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Priority {
-    /// Lowest priority: will run slowly when no higher priority requests are
+    /// Lowest priority, only for [`EventCache::backfill_room`]. Any other
+    /// request for the room stops it.
+    ///
+    /// [`EventCache::backfill_room`]: super::EventCache::backfill_room
+    Backfill,
+    /// Low priority: will run slowly when no higher priority requests are
     /// pending.
     Low,
     /// Default priority. Higher than [`Self::Low`] and lower than
@@ -70,6 +76,9 @@ pub(crate) enum Priority {
     /// Highest priority: will run before any other pending request.
     High,
 }
+
+/// How many batches without any event in a row end a backfill.
+const BACKFILL_MAX_EMPTY_BATCHES: usize = 5;
 
 /// When a single room's back-pagination run should stop: a predicate over each
 /// freshly loaded batch.
@@ -251,6 +260,9 @@ impl BackPaginationQueue {
         request: BackPaginationRequest,
     ) -> Result<BackPaginationHandle, BackPaginationQueueError> {
         let key = (request.room_id.clone(), request.priority);
+        if request.priority > Priority::Backfill {
+            self.cancel_backfill(&request.room_id);
+        }
         let (token, guard) = cancellation_for(&self.inner.cancellations, key);
 
         let (completion_tx, completion_rx) = oneshot::channel();
@@ -262,6 +274,14 @@ impl BackPaginationQueue {
             .map_err(|_| BackPaginationQueueError::ShutDown)?;
 
         Ok(BackPaginationHandle { guard, completion: Some(completion_rx) })
+    }
+
+    /// Cancel the room's request at [`Priority::Backfill`], if any.
+    pub(crate) fn cancel_backfill(&self, room_id: &RoomId) {
+        let key = (room_id.to_owned(), Priority::Backfill);
+        if let Some(cancellation) = self.inner.cancellations.lock().get(&key) {
+            cancellation.token.cancel();
+        }
     }
 }
 
@@ -575,17 +595,34 @@ async fn run_request(
                 return BackPaginationRunResult { reason: BackPaginationStopReason::Failed };
             }
         };
-        (room.pagination(), subscriber)
+        let pagination = if request.priority == Priority::Backfill {
+            Either::Left(room.backfill(token.clone()))
+        } else {
+            Either::Right(room.pagination())
+        };
+        (pagination, subscriber)
     };
 
     let mut batches = 0usize;
+    let mut empty_batches = 0usize;
 
     let reason = loop {
         if token.is_cancelled() {
             break BackPaginationStopReason::Cancelled;
         }
 
-        let outcome = match pagination.run_backwards_once(request.batch_size).await {
+        let outcome = match &pagination {
+            // A backfill must not go on with the next page once it is
+            // cancelled, also when the pagination restarts by itself: that page
+            // could be one that whoever cancelled it has to load.
+            Either::Left(backfill) => tokio::select! {
+                biased;
+                () = token.cancelled() => break BackPaginationStopReason::Cancelled,
+                outcome = backfill.run_backwards_once(request.batch_size) => outcome,
+            },
+            Either::Right(pagination) => pagination.run_backwards_once(request.batch_size).await,
+        };
+        let outcome = match outcome {
             Ok(outcome) => outcome,
             Err(err) => {
                 warn!("back-pagination failed: {err}");
@@ -604,7 +641,15 @@ async fn run_request(
         }
 
         if outcome.events.is_empty() {
-            break BackPaginationStopReason::NoDataAvailable;
+            // The server may send a page without events before the start of the
+            // room, or only events that we already have.
+            empty_batches += 1;
+            if request.priority != Priority::Backfill || empty_batches >= BACKFILL_MAX_EMPTY_BATCHES
+            {
+                break BackPaginationStopReason::NoDataAvailable;
+            }
+        } else {
+            empty_batches = 0;
         }
 
         batches += 1;

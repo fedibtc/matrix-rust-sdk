@@ -33,6 +33,7 @@ use matrix_sdk_base::{
 use matrix_sdk_common::{SendOutsideWasm, SyncOutsideWasm};
 use pin_project_lite::pin_project;
 use ruma::api::Direction;
+use tokio_util::sync::CancellationToken;
 use tracing::{error, trace};
 
 pub use super::super::pagination::PaginationStatus;
@@ -48,9 +49,12 @@ use super::{
         },
         read_receipts::{contains_a_receipt_target, unresolved_receipt_targets},
     },
-    RoomEventCacheInner, RoomEventCacheUpdate,
+    RoomEventCacheInner, RoomEventCacheState, RoomEventCacheUpdate,
 };
-use crate::{event_cache::caches::pagination::SharedPaginationStatus, room::MessagesOptions};
+use crate::{
+    event_cache::{caches::pagination::SharedPaginationStatus, states::StateLockWriteGuard},
+    room::MessagesOptions,
+};
 
 pin_project! {
     /// A subscriber to a [`PaginationStatus`].
@@ -165,8 +169,95 @@ impl PaginatedCache for Arc<RoomEventCacheInner> {
         &self,
         is_current: impl Fn() -> bool + SendOutsideWasm + SyncOutsideWasm,
     ) -> Result<LoadMoreEventsBackwardsOutcome> {
+        self.load_more_events_backwards_as(false, is_current).await
+    }
+
+    async fn mark_has_waited_for_initial_prev_token(&self) -> Result<()> {
+        *self.state.write().await?.waited_for_initial_prev_token_mut() = true;
+
+        Ok(())
+    }
+
+    async fn wait_for_prev_token(&self) {
+        self.pagination_batch_token_notifier.notified().await
+    }
+
+    async fn paginate_backwards_with_network(
+        &self,
+        batch_size: u16,
+        prev_token: &Option<String>,
+    ) -> Result<Option<(Vec<Event>, Option<String>)>> {
+        let Some(room) = self.weak_room.get() else {
+            // The client is shutting down.
+            return Ok(None);
+        };
+
+        let mut options = MessagesOptions::new(Direction::Backward).from(prev_token.as_deref());
+        options.limit = batch_size.into();
+
+        let response = room
+            .messages(options)
+            .await
+            .map_err(|err| EventCacheError::PaginationError(Arc::new(err)))?;
+
+        Ok(Some((response.chunk, response.end)))
+    }
+
+    async fn conclude_backwards_pagination_from_network(
+        &self,
+        events: Vec<Event>,
+        prev_token: Option<String>,
+        new_token: Option<String>,
+        is_current: impl Fn() -> bool + SendOutsideWasm + SyncOutsideWasm,
+    ) -> Result<Option<BackPaginationOutcome>> {
+        self.conclude_backwards_pagination_as(false, events, prev_token, new_token, is_current)
+            .await
+    }
+}
+
+impl RoomEventCacheInner {
+    async fn load_more_events_backwards_as(
+        &self,
+        is_backfill: bool,
+        is_current: impl Fn() -> bool + SendOutsideWasm + SyncOutsideWasm,
+    ) -> Result<LoadMoreEventsBackwardsOutcome> {
         let mut state = self.state.write().await?;
 
+        state.state.is_backfilling = is_backfill;
+        state.state.has_backfilled |= is_backfill;
+        let result = self.load_more_events_backwards_impl(&mut state, is_current).await;
+        state.state.is_backfilling = false;
+
+        result
+    }
+
+    async fn conclude_backwards_pagination_as(
+        &self,
+        is_backfill: bool,
+        events: Vec<Event>,
+        prev_token: Option<String>,
+        new_token: Option<String>,
+        is_current: impl Fn() -> bool + SendOutsideWasm + SyncOutsideWasm,
+    ) -> Result<Option<BackPaginationOutcome>> {
+        let mut state = self.state.write().await?;
+
+        state.state.is_backfilling = is_backfill;
+        state.state.has_backfilled |= is_backfill;
+        let result = self
+            .conclude_backwards_pagination_impl(
+                &mut state, events, prev_token, new_token, is_current,
+            )
+            .await;
+        state.state.is_backfilling = false;
+
+        result
+    }
+
+    async fn load_more_events_backwards_impl(
+        &self,
+        state: &mut StateLockWriteGuard<'_, RoomEventCacheState>,
+        is_current: impl Fn() -> bool + SendOutsideWasm + SyncOutsideWasm,
+    ) -> Result<LoadMoreEventsBackwardsOutcome> {
         if !is_current() {
             return Ok(LoadMoreEventsBackwardsOutcome::Outdated);
         }
@@ -314,46 +405,14 @@ impl PaginatedCache for Arc<RoomEventCacheInner> {
         })
     }
 
-    async fn mark_has_waited_for_initial_prev_token(&self) -> Result<()> {
-        *self.state.write().await?.waited_for_initial_prev_token_mut() = true;
-
-        Ok(())
-    }
-
-    async fn wait_for_prev_token(&self) {
-        self.pagination_batch_token_notifier.notified().await
-    }
-
-    async fn paginate_backwards_with_network(
+    async fn conclude_backwards_pagination_impl(
         &self,
-        batch_size: u16,
-        prev_token: &Option<String>,
-    ) -> Result<Option<(Vec<Event>, Option<String>)>> {
-        let Some(room) = self.weak_room.get() else {
-            // The client is shutting down.
-            return Ok(None);
-        };
-
-        let mut options = MessagesOptions::new(Direction::Backward).from(prev_token.as_deref());
-        options.limit = batch_size.into();
-
-        let response = room
-            .messages(options)
-            .await
-            .map_err(|err| EventCacheError::PaginationError(Arc::new(err)))?;
-
-        Ok(Some((response.chunk, response.end)))
-    }
-
-    async fn conclude_backwards_pagination_from_network(
-        &self,
+        state: &mut StateLockWriteGuard<'_, RoomEventCacheState>,
         events: Vec<Event>,
         prev_token: Option<String>,
         mut new_token: Option<String>,
         is_current: impl Fn() -> bool + SendOutsideWasm + SyncOutsideWasm,
     ) -> Result<Option<BackPaginationOutcome>> {
-        let mut state = self.state.write().await?;
-
         if !is_current() {
             return Ok(None);
         }
@@ -481,6 +540,85 @@ impl PaginatedCache for Arc<RoomEventCacheInner> {
         }
 
         Ok(Some(BackPaginationOutcome { events, reached_start }))
+    }
+}
+
+/// A [`PaginatedCache`] for a backfill: the room's, except for who is told of
+/// the events, see [`EventCache::backfill_room`].
+///
+/// [`EventCache::backfill_room`]: super::super::super::EventCache::backfill_room
+#[derive(Clone)]
+struct BackfilledCache {
+    room: Arc<RoomEventCacheInner>,
+    /// Once this is cancelled, nothing more is loaded, also if the server's
+    /// answer is there already and only waits for the lock on the state.
+    token: CancellationToken,
+}
+
+impl PaginatedCache for BackfilledCache {
+    fn status(&self) -> &SharedObservable<SharedPaginationStatus> {
+        self.room.status()
+    }
+
+    fn is_backfill(&self) -> bool {
+        true
+    }
+
+    async fn load_more_events_backwards(
+        &self,
+        is_current: impl Fn() -> bool + SendOutsideWasm + SyncOutsideWasm,
+    ) -> Result<LoadMoreEventsBackwardsOutcome> {
+        self.room
+            .load_more_events_backwards_as(true, || !self.token.is_cancelled() && is_current())
+            .await
+    }
+
+    async fn mark_has_waited_for_initial_prev_token(&self) -> Result<()> {
+        self.room.mark_has_waited_for_initial_prev_token().await
+    }
+
+    async fn wait_for_prev_token(&self) {
+        self.room.wait_for_prev_token().await
+    }
+
+    async fn paginate_backwards_with_network(
+        &self,
+        batch_size: u16,
+        prev_token: &Option<String>,
+    ) -> Result<Option<(Vec<Event>, Option<String>)>> {
+        self.room.paginate_backwards_with_network(batch_size, prev_token).await
+    }
+
+    async fn conclude_backwards_pagination_from_network(
+        &self,
+        events: Vec<Event>,
+        prev_token: Option<String>,
+        new_token: Option<String>,
+        is_current: impl Fn() -> bool + SendOutsideWasm + SyncOutsideWasm,
+    ) -> Result<Option<BackPaginationOutcome>> {
+        self.room
+            .conclude_backwards_pagination_as(true, events, prev_token, new_token, || {
+                !self.token.is_cancelled() && is_current()
+            })
+            .await
+    }
+}
+
+/// Like [`RoomPagination`], for [`EventCache::backfill_room`].
+///
+/// [`EventCache::backfill_room`]: super::super::super::EventCache::backfill_room
+pub(in super::super::super) struct RoomBackfill(Pagination<BackfilledCache>);
+
+impl RoomBackfill {
+    pub(super) fn new(room: Arc<RoomEventCacheInner>, token: CancellationToken) -> Self {
+        Self(Pagination::new(BackfilledCache { room, token }))
+    }
+
+    pub(in super::super::super) async fn run_backwards_once(
+        &self,
+        batch_size: u16,
+    ) -> Result<BackPaginationOutcome> {
+        self.0.run_backwards_once(batch_size).await
     }
 }
 
