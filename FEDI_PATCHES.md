@@ -371,6 +371,14 @@ The commit that adds this entry
 - **Change:** adds `SendHandle::abort_unless_being_sent`, which says whether the event was removed, is being sent, or isn't in the queue any more.
 - **Drop when:** upstream can abort only what isn't being sent. It doesn't yet.
 
+### Keep the reactions of a deleted message
+
+The commit that adds this entry
+
+- **Why:** some apps delete a message but leave a placeholder that people can still react to, such as Fedi's view-once photos. The timeline dropped a deleted message's reactions and ignored later ones, though the server keeps them.
+- **Change:** a redacted timeline item keeps its reactions, and later ones are added or removed as usual. Undoing a local redaction keeps the reactions that changed meanwhile.
+- **Drop when:** upstream does the same, or no app of ours shows reactions on deleted messages.
+
 ### Fedi's group tips and chat app updates don't count as unread
 
 `c1091987f`, and the commit that adds this line

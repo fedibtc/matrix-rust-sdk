@@ -153,9 +153,6 @@ pub(super) struct UnredactedEventTimelineItem {
     /// The original content before redaction.
     content: TimelineItemContent,
 
-    /// The reactions before redaction.
-    reactions: ReactionsByKeyBySender,
-
     /// JSON of the original event.
     pub(crate) original_json: Option<Raw<AnySyncTimelineEvent>>,
 
@@ -592,7 +589,6 @@ impl EventTimelineItem {
     pub(super) fn redact(&self, rules: &RedactionRules, is_local: bool) -> Self {
         let unredacted_item = is_local.then(|| UnredactedEventTimelineItem {
             content: self.content.clone(),
-            reactions: self.reactions.clone(),
             original_json: self.original_json().cloned(),
             latest_edit_json: self.latest_edit_json().cloned(),
         });
@@ -611,7 +607,7 @@ impl EventTimelineItem {
             unredacted_item,
             redaction_send_state: None,
             edit_send_state: None,
-            reactions: Default::default(),
+            reactions: self.reactions.clone(),
             unedited_kind: None,
             kind,
             is_room_encrypted: self.is_room_encrypted,
@@ -643,7 +639,7 @@ impl EventTimelineItem {
             unredacted_item: None,
             redaction_send_state: None,
             edit_send_state: None,
-            reactions: unredacted_item.reactions.clone(),
+            reactions: self.reactions.clone(),
             unedited_kind: None,
             kind,
             is_room_encrypted: self.is_room_encrypted,

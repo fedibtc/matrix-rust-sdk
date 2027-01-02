@@ -612,16 +612,23 @@ impl Aggregations {
     /// identified by the given [`TimelineEventItemId`].
     pub fn add(&mut self, related_to: TimelineEventItemId, aggregation: Aggregation) {
         // If the aggregation is a redaction, it invalidates all the other
-        // aggregations; remove them.
-        if matches!(aggregation.kind, AggregationKind::Redaction) {
-            for agg in self.related_events.remove(&related_to).unwrap_or_default() {
-                self.inverted_map.remove(&agg.own_id);
-            }
+        // aggregations but the reactions; remove them.
+        if matches!(aggregation.kind, AggregationKind::Redaction)
+            && let Some(aggregations) = self.related_events.get_mut(&related_to)
+        {
+            aggregations.retain(|agg| {
+                let is_kept = matches!(agg.kind, AggregationKind::Reaction { .. });
+                if !is_kept {
+                    self.inverted_map.remove(&agg.own_id);
+                }
+                is_kept
+            });
         }
 
         // If there was any redaction among the current aggregation, adding a
-        // new one should be a noop.
-        if let Some(previous_aggregations) = self.related_events.get(&related_to)
+        // new one that isn't a reaction should be a noop.
+        if !matches!(aggregation.kind, AggregationKind::Reaction { .. })
+            && let Some(previous_aggregations) = self.related_events.get(&related_to)
             && previous_aggregations
                 .iter()
                 .any(|agg| matches!(agg.kind, AggregationKind::Redaction))

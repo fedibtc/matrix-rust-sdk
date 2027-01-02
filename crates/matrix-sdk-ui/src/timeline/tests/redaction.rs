@@ -33,7 +33,9 @@ use stream_assert::{assert_next_matches, assert_pending};
 use super::TestTimeline;
 use crate::timeline::{
     AnyOtherStateEventContentChange, EventSendState, TimelineDetails, TimelineItemContent,
-    event_item::{EventTimelineItemKind, RemoteEventOrigin, RemoteEventTimelineItem},
+    event_item::{
+        EventTimelineItem, EventTimelineItemKind, RemoteEventOrigin, RemoteEventTimelineItem,
+    },
 };
 
 #[async_test]
@@ -188,8 +190,67 @@ async fn test_redaction_before_event() {
     assert_matches!(first_item.original_json(), None);
     assert_matches!(first_item.latest_edit_json(), None);
 
-    // And the reactions didn't get applied.
-    assert!(first_item.reactions().is_empty());
+    // And it keeps the reactions from before and after the redaction.
+    assert_eq!(first_item.reactions().keys().collect::<Vec<_>>(), ["😀", "👍"]);
+}
+
+#[async_test]
+async fn test_redacted_event_keeps_reactions() {
+    let timeline = TestTimeline::new().await;
+    let mut stream = timeline.subscribe_events().await;
+
+    let f = &timeline.factory;
+    let event_id = owned_event_id!("$1");
+    let first = owned_event_id!("$first");
+    let keys = |item: &EventTimelineItem| item.reactions().keys().cloned().collect::<Vec<_>>();
+
+    timeline.handle_live_event(f.text_msg("hi").sender(User::Alice).event_id(&event_id)).await;
+    assert_next_matches!(stream, VectorDiff::PushBack { .. });
+    timeline
+        .handle_live_event(f.reaction(&event_id, "😀").sender(User::Bob).event_id(&first))
+        .await;
+    assert_next_matches!(stream, VectorDiff::Set { index: 0, .. });
+
+    timeline.handle_live_event(f.redaction(&event_id).sender(User::Bob)).await;
+    let item = assert_next_matches!(stream, VectorDiff::Set { index: 0, value } => value);
+    assert!(item.content().is_redacted());
+    assert_eq!(keys(&item), ["😀"]);
+
+    // A later reaction is added,
+    timeline.handle_live_event(f.reaction(&event_id, "👍").sender(User::Alice)).await;
+    let item = assert_next_matches!(stream, VectorDiff::Set { index: 0, value } => value);
+    assert!(item.content().is_redacted());
+    assert_eq!(keys(&item), ["😀", "👍"]);
+
+    // and an earlier one can still be removed.
+    timeline.handle_live_event(f.redaction(&first).sender(User::Bob)).await;
+    let item = assert_next_matches!(stream, VectorDiff::Set { index: 0, value } => value);
+    assert!(item.content().is_redacted());
+    assert_eq!(keys(&item), ["👍"]);
+    assert_pending!(stream);
+}
+
+#[async_test]
+async fn test_undone_redaction_keeps_later_reactions() {
+    let timeline = TestTimeline::new().await;
+    let mut stream = timeline.subscribe_events().await;
+
+    let f = &timeline.factory;
+    let event_id = owned_event_id!("$1");
+
+    timeline.handle_live_event(f.text_msg("hi").sender(User::Alice).event_id(&event_id)).await;
+    assert_next_matches!(stream, VectorDiff::PushBack { .. });
+
+    let txn_id = timeline.handle_local_redaction(event_id.clone()).await;
+    assert_next_matches!(stream, VectorDiff::Set { index: 0, .. });
+    timeline.handle_live_event(f.reaction(&event_id, "👍").sender(User::Bob)).await;
+    assert_next_matches!(stream, VectorDiff::Set { index: 0, .. });
+
+    timeline.controller.discard_local_echo(&txn_id).await;
+    let item = assert_next_matches!(stream, VectorDiff::Set { index: 0, value } => value);
+    assert!(!item.content().is_redacted());
+    assert!(item.reactions().contains_key("👍"));
+    assert_pending!(stream);
 }
 
 #[async_test]
@@ -205,13 +266,16 @@ async fn test_reaction_redaction() {
 
     let msg_event_id = item.event_id().unwrap();
 
-    timeline.handle_live_event(f.reaction(msg_event_id, "+1").sender(User::Bob)).await;
+    let reaction_event_id = event_id!("$reaction");
+    timeline
+        .handle_live_event(
+            f.reaction(msg_event_id, "+1").sender(User::Bob).event_id(reaction_event_id),
+        )
+        .await;
     let item = assert_next_matches!(stream, VectorDiff::Set { index: 0, value } => value);
     assert_eq!(item.reactions().len(), 1);
 
     // TODO: After adding raw timeline items, check for one here
-
-    let reaction_event_id = item.event_id().unwrap();
 
     timeline.handle_live_event(f.redaction(reaction_event_id).sender(User::Bob)).await;
     let item = assert_next_matches!(stream, VectorDiff::Set { index: 0, value } => value);
@@ -251,9 +315,15 @@ async fn test_reaction_redaction_timeline_filter() {
     assert_eq!(timeline.controller.items().await.len(), 2);
 
     // Reaction is attached to the message and doesn't add a timeline item.
-    timeline.handle_live_event(f.reaction(item.event_id().unwrap(), "+1").sender(User::Bob)).await;
-    let item = assert_next_matches!(stream, VectorDiff::Set { index: 0, value } => value);
-    let reaction_event_id = item.event_id().unwrap();
+    let reaction_event_id = event_id!("$reaction");
+    timeline
+        .handle_live_event(
+            f.reaction(item.event_id().unwrap(), "+1")
+                .sender(User::Bob)
+                .event_id(reaction_event_id),
+        )
+        .await;
+    assert_next_matches!(stream, VectorDiff::Set { index: 0, .. });
     assert_eq!(timeline.controller.items().await.len(), 2);
 
     // Redacting the reaction doesn't add a timeline item.
